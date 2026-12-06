@@ -48,27 +48,41 @@ export default function SocialLinks({
       : "text-[#1a1a2e] hover:bg-[#7f85f7]/10 hover:text-[#7f85f7]"
 
   return (
-    <ul className={`flex flex-wrap items-center gap-1 ${className}`}>
-      {LINKS.filter((l) => l.href).map((l) => (
-        <li key={l.key}>
-          <a
-            href={l.href}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={`${SITE_FULL} on ${l.label}`}
-            title={l.label}
-            className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors duration-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#7f85f7] ${tone}`}
-          >
-            {l.key === "whatsapp" ? (
-              <WhatsAppIcon size={size} />
-            ) : (
-              <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d={PATHS[l.key]} />
-              </svg>
-            )}
-          </a>
-        </li>
-      ))}
+    // items-start keeps every icon on the same line while the Linktree link
+    // grows downward for its caption.
+    <ul className={`flex flex-wrap items-start gap-1 ${className}`}>
+      {LINKS.filter((l) => l.href).map((l) => {
+        // The Linktree glyph is not widely recognised, so it gets a caption.
+        const captioned = l.key === "linktree"
+        return (
+          <li key={l.key}>
+            <a
+              href={l.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`${SITE_FULL} on ${l.label}`}
+              title={l.label}
+              style={captioned ? { paddingTop: (40 - size) / 2 } : undefined}
+              className={`flex flex-col items-center transition-colors duration-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#7f85f7] ${
+                captioned ? "min-h-10 min-w-10 rounded-lg px-1 pb-1" : "h-10 w-10 justify-center rounded-full"
+              } ${tone}`}
+            >
+              {l.key === "whatsapp" ? (
+                <WhatsAppIcon size={size} />
+              ) : (
+                <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d={PATHS[l.key]} />
+                </svg>
+              )}
+              {captioned && (
+                <span aria-hidden="true" className="mt-1 text-[10px] font-medium leading-none">
+                  {l.label}
+                </span>
+              )}
+            </a>
+          </li>
+        )
+      })}
     </ul>
   )
 }
