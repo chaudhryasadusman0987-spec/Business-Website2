@@ -7,6 +7,7 @@ import ImageWithFallback from "@/components/ui/ImageWithFallback"
 import BrandLogo from "@/components/ui/BrandLogo"
 import QuoteCTABanner from "@/components/sections/QuoteCTABanner"
 import { SITE_FULL } from "@/data/site"
+import SocialLinks from "@/components/SocialLinks"
 import { withSocial } from "@/lib/seo"
 
 export const metadata: Metadata = withSocial({
@@ -173,6 +174,14 @@ export default function AboutPage() {
               </AnimateIn>
             ))}
           </div>
+        </div>
+      </section>
+
+      {/* Follow our work */}
+      <section className="bg-white on-light pb-14 lg:pb-20">
+        <div className="max-w-container mx-auto flex flex-col items-center gap-2 px-4 sm:px-6 lg:px-8">
+          <p className="font-semibold text-[15px] text-[#1a1a2e]">Follow our work</p>
+          <SocialLinks variant="dark" />
         </div>
       </section>
 

@@ -5,6 +5,7 @@ import Link from "next/link"
 import { useForm } from "react-hook-form"
 import { Phone, Mail, MapPin, ArrowRight, ChevronRight, Check } from "lucide-react"
 import BrandLogo from "@/components/ui/BrandLogo"
+import SocialLinks from "@/components/SocialLinks"
 import {
   SITE_PHONE,
   SITE_EMAIL,
@@ -224,6 +225,14 @@ export default function ContactPage() {
                 Brisbane, Gold Coast, Sunshine Coast, Queensland-wide and
                 Australia
               </p>
+            </div>
+
+            <div className="bg-white border border-line rounded-card p-6 on-light">
+              <h3 className="font-bold text-[#1a1a2e]">Find us online</h3>
+              <p className="text-muted text-[13px] mt-1 mb-2">
+                Recent installs, fleet updates and offers.
+              </p>
+              <SocialLinks variant="dark" className="-ml-2.5" />
             </div>
 
             <div className="bg-brand-tint rounded-card p-6 mt-4 on-light">

@@ -14,6 +14,7 @@ import {
   SITE_TAGLINE,
   COMPANY_LEGAL_NAME,
   COMPANY_ABN,
+  SITE_SOCIAL,
 } from "@/data/site"
 import { openingHoursJsonLd } from "@/components/seo/JsonLd"
 import { getGoogleReviews } from "@/lib/googleReviews"
@@ -89,6 +90,8 @@ const localBusinessJsonLd = {
     { "@type": "AdministrativeArea", name: "South East Queensland" },
   ],
   openingHoursSpecification: openingHoursJsonLd(),
+  // Social profiles from site.ts (Linktree and WhatsApp left out on purpose).
+  sameAs: [SITE_SOCIAL.facebook, SITE_SOCIAL.instagram, SITE_SOCIAL.tiktok, SITE_SOCIAL.threads].filter(Boolean),
   knowsAbout: [
     "CCTV installation",
     "Security systems",

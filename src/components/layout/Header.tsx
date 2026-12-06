@@ -5,6 +5,7 @@ import Link from "next/link"
 import { usePathname } from "next/navigation"
 import { Menu, X, ChevronDown, Phone, Mail, ArrowRight, Cctv, Car, Monitor } from "lucide-react"
 import { buttonClass } from "@/components/ui/Button"
+import SocialLinks from "@/components/SocialLinks"
 import {
   SITE_EMAIL,
   SITE_FULL,
@@ -302,6 +303,7 @@ export default function Header() {
             {SITE_EMAIL}
           </a>
           <p className="px-4 pt-2 text-[13px] text-on-dark-muted sm:px-6">{SITE_HOURS}</p>
+          <SocialLinks variant="light" className="mt-3 px-2 sm:px-4" />
         </nav>
 
         {/* CTA — follows the section the visitor is in (see primaryCta) */}

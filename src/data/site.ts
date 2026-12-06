@@ -116,9 +116,24 @@ export const IT_WHATSAPP_LINK =
   "https://wa.me/" + IT_WHATSAPP.replace(/\D/g, "") + "?text=" +
   encodeURIComponent("Hi, I'm interested in Pak Oz Technologies IT services (website / app / AI automation).")
 
-// WhatsApp on the main number, for every page outside /services/it-services.
-// The pre-filled message names the parent company; the IT link above names
-// the IT sub-brand and is used on IT pages only.
+// ============================================================
+//  SOCIAL PROFILES — read by <SocialLinks /> (footer, mobile menu, contact,
+//  about) and by the LocalBusiness JSON-LD "sameAs" (all except Linktree).
+//  Set a value to "" to hide that icon everywhere.
+// ============================================================
+export const SITE_SOCIAL = {
+  facebook:  "https://www.facebook.com/share/14wLfRyzpzm/",
+  instagram: "https://www.instagram.com/pakozsolutions",
+  threads:   "https://www.threads.com/@pakozsolutions",
+  tiktok:    "https://www.tiktok.com/@pakozsolutions",
+  linktree:  "https://linktr.ee/pakozsolutions",
+}
+
+// Main WhatsApp (Pak Oz Solutions), for every page outside
+// /services/it-services. IT pages use IT_WHATSAPP_LINK above.
+export const SITE_WHATSAPP = "https://wa.me/61424948512"
+// The same chat with a pre-filled message naming the parent company — used by
+// the mobile quick-action bar.
 export const SITE_WHATSAPP_LINK =
-  "https://wa.me/" + SITE_PHONE.replace(/\D/g, "") + "?text=" +
+  SITE_WHATSAPP + "?text=" +
   encodeURIComponent(`Hi, I'd like to ask about ${SITE_FULL} services.`)

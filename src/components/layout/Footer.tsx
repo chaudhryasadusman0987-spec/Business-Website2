@@ -1,5 +1,6 @@
 import Link from "next/link"
 import NewsletterForm from "@/components/layout/NewsletterForm"
+import SocialLinks from "@/components/SocialLinks"
 import { services } from "@/data/services"
 import {
   SITE_FULL,
@@ -14,9 +15,6 @@ import {
   IT_WHATSAPP_LINK,
   IT_WHATSAPP_LOCAL,
 } from "@/data/site"
-
-// NOTE: social icons removed — they pointed at "#" with no real profiles behind
-// them. Add them back with real URLs once the accounts exist.
 
 // 44px tall on phones for touch; compact rows on desktop.
 const LINK =
@@ -67,6 +65,8 @@ export default function Footer() {
                 Your trusted Australian multi-service partner for security,
                 mobility, and technology.
               </p>
+              <p className="mt-5 text-[13px] font-semibold text-white">Follow us</p>
+              <SocialLinks variant="light" className="-ml-2.5 mt-1" />
             </div>
 
             <div className="lg:mt-6">
