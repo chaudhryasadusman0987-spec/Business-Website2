@@ -592,7 +592,7 @@ export default function DashboardPage() {
           <div className="text-[#666880] text-[11px] mt-0.5">Admin Panel</div>
         </div>
 
-        <nav className="flex-1 py-4">
+        <nav className="flex-1 py-4 overflow-y-auto">
           {navItems.map((item) => {
             const active = tab === item.id
             return (

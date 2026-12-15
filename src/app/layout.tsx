@@ -3,6 +3,7 @@ import { Inter, Poppins } from "next/font/google"
 import "./globals.css"
 import Header from "@/components/layout/Header"
 import Footer from "@/components/layout/Footer"
+import HideOnAdmin from "@/components/layout/HideOnAdmin"
 import NewsTicker from "@/components/layout/NewsTicker"
 import PromoProvider from "@/components/providers/PromoProvider"
 import AIChatBubble from "@/components/ui/AIChatBubble"
@@ -140,11 +141,11 @@ export default async function RootLayout({
       </head>
       <body>
         <PromoProvider>
-          <Header />
-          <NewsTicker />
+          <HideOnAdmin><Header /></HideOnAdmin>
+          <HideOnAdmin><NewsTicker /></HideOnAdmin>
           <main>{children}</main>
-          <Footer />
-          <AIChatBubble />
+          <HideOnAdmin><Footer /></HideOnAdmin>
+          <HideOnAdmin><AIChatBubble /></HideOnAdmin>
         </PromoProvider>
       </body>
     </html>
