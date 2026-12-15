@@ -49,7 +49,7 @@ const terms = [
   { label: "Payment", value: "Weekly, in advance" },
   { label: "Minimum term", value: "4 weeks" },
   { label: "Security bond", value: "Refunded at the end" },
-  { label: "Insurance excess", value: "$1,300 AUD" },
+  { label: "Insurance Access Fee", value: "$1,250 AUD" },
   { label: "Roadside assistance", value: "Included" },
   { label: "Servicing & maintenance", value: "Included" },
 ]
@@ -75,7 +75,7 @@ export default async function CarRentalPage() {
       ? { value: String(count), label: "Cars on the yard" }
       : { value: "Weekly", label: "Payment cycle" },
     { value: "4", label: "Week minimum" },
-    { value: "$1,300", label: "Insurance excess" },
+    { value: "$1,250", label: "Insurance Access Fee" },
   ]
 
   return (

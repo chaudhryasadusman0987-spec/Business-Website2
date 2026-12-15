@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server"
-import { createLeaseAgreement } from "@/lib/db"
+import { createLeaseAgreement, getVehicle } from "@/lib/db"
+import { DEFAULT_INSURANCE_EXCESS } from "@/lib/insurance-excess"
 import { sendEmail } from "@/lib/mailer"
 import { SITE_PHONE, SITE_DOMAIN } from "@/data/site"
 
@@ -16,6 +17,14 @@ export async function POST(req: Request) {
         { error: "Renter name, email, vehicle rego and weekly rent are required." },
         { status: 400 },
       )
+    }
+
+    // Insurance Access Fee: what the admin typed, else the car's own excess.
+    // This is the amount the renter authorises for their card at signing.
+    let insuranceAccessFee = Number(body.insuranceAccessFee || 0)
+    if (!(insuranceAccessFee > 0)) {
+      const vehicle = body.vehicleId ? await getVehicle(String(body.vehicleId)).catch(() => null) : null
+      insuranceAccessFee = vehicle?.insuranceExcess ?? DEFAULT_INSURANCE_EXCESS
     }
 
     const agreement = await createLeaseAgreement({
@@ -35,7 +44,7 @@ export async function POST(req: Request) {
       odometerStart: body.odometerStart || "",
       weeklyRent: Number(body.weeklyRent),
       securityDeposit: Number(body.securityDeposit || 0),
-      insuranceAccessFee: Number(body.insuranceAccessFee || 0),
+      insuranceAccessFee,
       startDate: body.startDate || "",
       startTime: body.startTime || "",
     })
@@ -57,6 +66,8 @@ export async function POST(req: Request) {
             <p>Hi ${agreement.renterName.split(" ")[0]},</p>
             <p>Please review and sign your vehicle lease agreement for the
               ${agreement.make} ${agreement.model} (${agreement.rego}).</p>
+            <p style="font-size:13px;color:#444">You'll be asked to save a card on file
+              before signing — nothing is charged then.</p>
             <a href="${signUrl}"
               style="display:inline-block;background:#7f85f7;color:white;
                 padding:14px 28px;border-radius:10px;text-decoration:none;

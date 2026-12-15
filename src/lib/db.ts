@@ -11,6 +11,12 @@ import {
   type VehicleInput,
 } from "@/lib/vehicles"
 import { photoPath } from "@/lib/vehicle-photos"
+import {
+  DEFAULT_INSURANCE_EXCESS,
+  OPEN_CLAIM_STATUSES,
+  type AtFault,
+  type ClaimStatus,
+} from "@/lib/insurance-excess"
 
 // Database layer. Server-only (imports @neondatabase/serverless) — only import
 // from route handlers, never from client components. Connects via DATABASE_URL
@@ -185,11 +191,51 @@ export async function createVehiclesTable(): Promise<void> {
   `
   // One plate, one car. Case-insensitive, and blank regos (a car added before
   // its plate is known) are left out so several can coexist.
+  await migrateVehicleCompliance()
   await db`
     CREATE UNIQUE INDEX IF NOT EXISTS vehicles_rego_unique
     ON vehicles (upper(rego))
     WHERE rego IS NOT NULL AND rego <> ''
   `
+}
+
+/**
+ * Compliance dates (internal, shown only in the dashboards) and when the
+ * status last changed — the weekly Fleet agent reads both. Cars that predate
+ * status_changed_at start from their created_at. Idempotent.
+ */
+async function migrateVehicleCompliance(): Promise<void> {
+  const db = sql()
+  await db`ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS rego_expiry DATE`
+  await db`ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS ctp_expiry DATE`
+  await db`ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS insurance_expiry DATE`
+  await db`ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS next_service_date DATE`
+  // Added without a default first: a default would stamp every existing row
+  // with the migration time instead of letting the backfill use created_at.
+  await db`ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS status_changed_at TIMESTAMPTZ`
+  await db`
+    UPDATE vehicles SET status_changed_at = created_at WHERE status_changed_at IS NULL
+  `
+  await db`ALTER TABLE vehicles ALTER COLUMN status_changed_at SET DEFAULT now()`
+  // Per-car Insurance Access Fee (excess), charged after an approved claim.
+  await db`
+    ALTER TABLE vehicles
+    ADD COLUMN IF NOT EXISTS insurance_excess NUMERIC NOT NULL DEFAULT 1250
+  `
+}
+
+let vehicleCompliance: Promise<void> | null = null
+
+/**
+ * Runs migrateVehicleCompliance once per server instance, so a vehicle save
+ * right after a deploy works before anyone has visited /api/db/setup.
+ */
+export function ensureVehicleCompliance(): Promise<void> {
+  vehicleCompliance ??= migrateVehicleCompliance().catch((e) => {
+    vehicleCompliance = null // let the next request retry
+    throw e
+  })
+  return vehicleCompliance
 }
 
 /** Turns the unique-index violation into a message the dashboard can show. */
@@ -337,8 +383,10 @@ export async function ensureSchema(): Promise<void> {
   await createPackagesTable()
   await createNegotiationsTable()
   await createRentalAgreementsTable()
-  await createLeaseAgreementsTable()
+  await ensureLeaseSchema()
   await ensureRentalProtectionSchema()
+  await ensureAccidentClaimsSchema()
+  await createAgentReportsTable()
   await db`
     CREATE TABLE IF NOT EXISTS products (
       id             TEXT PRIMARY KEY,
@@ -519,6 +567,8 @@ interface VehicleRow {
   image_alt: string | null
   weekly_rate: string | number
   bond: string | number
+  // Absent until the insurance_excess migration has run.
+  insurance_excess?: string | number | null
   available: boolean
   status: string | null
   sort_order: number
@@ -529,7 +579,27 @@ interface VehicleRow {
   seats: number | null
   // JSONB — parsed by the driver, like `images`.
   colours: unknown
+  // DATE columns. Absent from the light query and until the migration runs.
+  rego_expiry?: string | Date | null
+  ctp_expiry?: string | Date | null
+  insurance_expiry?: string | Date | null
+  next_service_date?: string | Date | null
   created_at: string | Date
+}
+
+/**
+ * A DATE column as "YYYY-MM-DD". The driver may hand back a string or a Date
+ * built at local midnight, so a Date is read with local getters — reading it
+ * as UTC would shift the day in Brisbane.
+ */
+function dateOnly(v: string | Date | null | undefined): string {
+  if (!v) return ""
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) return ""
+    const p = (n: number) => String(n).padStart(2, "0")
+    return `${v.getFullYear()}-${p(v.getMonth() + 1)}-${p(v.getDate())}`
+  }
+  return String(v).slice(0, 10)
 }
 
 function toVehicle(r: VehicleRow): RentalVehicle {
@@ -547,6 +617,8 @@ function toVehicle(r: VehicleRow): RentalVehicle {
     // NUMERIC comes back as a string from the driver.
     weeklyRate: Number(r.weekly_rate),
     bond: Number(r.bond),
+    insuranceExcess:
+      r.insurance_excess == null ? DEFAULT_INSURANCE_EXCESS : Number(r.insurance_excess),
     // Rows not yet migrated fall back to the old boolean.
     status: r.status
       ? parseVehicleStatus(r.status)
@@ -560,6 +632,10 @@ function toVehicle(r: VehicleRow): RentalVehicle {
     // right answer for every car on this yard, and beats rendering "0 Seats".
     seats: r.seats == null ? 5 : Number(r.seats),
     colours: Array.isArray(r.colours) ? r.colours.map(String) : [],
+    regoExpiry: dateOnly(r.rego_expiry),
+    ctpExpiry: dateOnly(r.ctp_expiry),
+    insuranceExpiry: dateOnly(r.insurance_expiry),
+    nextServiceDate: dateOnly(r.next_service_date),
     createdAt: r.created_at ? new Date(r.created_at).toISOString() : undefined,
   }
 }
@@ -632,7 +708,7 @@ async function readVehiclesLight(): Promise<RentalVehicle[]> {
            CASE WHEN image LIKE 'data:%' THEN NULL ELSE image END AS image,
            CASE WHEN image LIKE 'data:%' THEN md5(image) END AS image_md5,
            '[]'::jsonb AS images,
-           image_alt, weekly_rate, bond, available, status, sort_order,
+           image_alt, weekly_rate, bond, insurance_excess, available, status, sort_order,
            variant, fuel_type, engine, transmission, seats, colours, created_at
     FROM vehicles ORDER BY sort_order ASC, created_at ASC
   `) as (VehicleRow & { image_md5: string | null })[]
@@ -673,11 +749,17 @@ export async function getVehiclePhoto(
   }
 }
 
+/** A blank / zero / junk excess saves as the default rather than $0. */
+function excessOrDefault(x: number): number {
+  return Number.isFinite(x) && x > 0 ? Math.round(x * 100) / 100 : DEFAULT_INSURANCE_EXCESS
+}
+
 function newVehicleId(): string {
   return `veh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 }
 
 export async function createVehicle(input: VehicleInput): Promise<RentalVehicle> {
+  await ensureVehicleCompliance()
   const db = sql()
   const id = newVehicleId()
   // The driver serialises arrays to a Postgres array literal, which JSONB will
@@ -688,8 +770,9 @@ export async function createVehicle(input: VehicleInput): Promise<RentalVehicle>
   const rows = (await db`
     INSERT INTO vehicles
       (id, name, year, make, model, type, rego, image, images, image_alt,
-       weekly_rate, bond, available, status, sort_order,
-       variant, fuel_type, engine, transmission, seats, colours)
+       weekly_rate, bond, insurance_excess, available, status, sort_order,
+       variant, fuel_type, engine, transmission, seats, colours,
+       rego_expiry, ctp_expiry, insurance_expiry, next_service_date)
     VALUES (
       ${id},
       ${input.name},
@@ -703,6 +786,7 @@ export async function createVehicle(input: VehicleInput): Promise<RentalVehicle>
       ${input.imageAlt || null},
       ${input.weeklyRate},
       ${input.bond},
+      ${excessOrDefault(input.insuranceExcess)},
       ${input.status === "available"},
       ${input.status},
       ${input.sortOrder},
@@ -711,7 +795,11 @@ export async function createVehicle(input: VehicleInput): Promise<RentalVehicle>
       ${input.engine || null},
       ${input.transmission || null},
       ${input.seats},
-      ${colours}::jsonb
+      ${colours}::jsonb,
+      ${input.regoExpiry || null}::date,
+      ${input.ctpExpiry || null}::date,
+      ${input.insuranceExpiry || null}::date,
+      ${input.nextServiceDate || null}::date
     )
     RETURNING *
   `.catch((err) => {
@@ -725,6 +813,7 @@ export async function updateVehicle(
   id: string,
   input: VehicleInput,
 ): Promise<RentalVehicle | null> {
+  await ensureVehicleCompliance()
   const db = sql()
   const images = JSON.stringify(input.images)
   const colours = JSON.stringify(input.colours)
@@ -742,7 +831,11 @@ export async function updateVehicle(
       image_alt   = ${input.imageAlt || null},
       weekly_rate = ${input.weeklyRate},
       bond        = ${input.bond},
+      insurance_excess = ${excessOrDefault(input.insuranceExcess)},
       available   = ${input.status === "available"},
+      -- Right-hand side reads the old row, so this compares old vs new status.
+      status_changed_at = CASE WHEN status IS DISTINCT FROM ${input.status}
+                               THEN now() ELSE status_changed_at END,
       status      = ${input.status},
       sort_order  = ${input.sortOrder},
       variant      = ${input.variant || null},
@@ -750,7 +843,11 @@ export async function updateVehicle(
       engine       = ${input.engine || null},
       transmission = ${input.transmission || null},
       seats        = ${input.seats},
-      colours      = ${colours}::jsonb
+      colours      = ${colours}::jsonb,
+      rego_expiry       = ${input.regoExpiry || null}::date,
+      ctp_expiry        = ${input.ctpExpiry || null}::date,
+      insurance_expiry  = ${input.insuranceExpiry || null}::date,
+      next_service_date = ${input.nextServiceDate || null}::date
     WHERE id = ${id}
     RETURNING *
   `.catch((err) => {
@@ -1443,6 +1540,20 @@ export interface LeaseAgreement {
   signedAt: string | null
   signedIp: string | null
   createdAt: string
+  // Card on file for the Insurance Access Fee — saved (SetupIntent, off-session)
+  // on the e-sign page before the renter can sign. Null on older agreements.
+  stripeCustomerId: string | null
+  stripePaymentMethodId: string | null
+  setupIntentId: string | null
+  cardBrand: string | null
+  cardLast4: string | null
+  // The mandatory excess consent ticked before signing, exactly as shown.
+  excessConsentText: string | null
+  /** The fee amount in that consent — the most an accident claim may charge. */
+  excessConsentAmount: number | null
+  excessConsentAt: string | null
+  excessConsentIp: string | null
+  excessConsentUserAgent: string | null
 }
 
 interface LeaseAgreementRow {
@@ -1471,6 +1582,16 @@ interface LeaseAgreementRow {
   signed_at: string | Date | null
   signed_ip: string | null
   created_at: string | Date
+  stripe_customer_id?: string | null
+  stripe_payment_method_id?: string | null
+  setup_intent_id?: string | null
+  card_brand?: string | null
+  card_last4?: string | null
+  excess_consent_text?: string | null
+  excess_consent_amount?: string | number | null
+  excess_consent_at?: string | Date | null
+  excess_consent_ip?: string | null
+  excess_consent_user_agent?: string | null
 }
 
 function toLeaseAgreement(r: LeaseAgreementRow): LeaseAgreement {
@@ -1500,6 +1621,16 @@ function toLeaseAgreement(r: LeaseAgreementRow): LeaseAgreement {
     signedAt: r.signed_at ? new Date(r.signed_at).toISOString() : null,
     signedIp: r.signed_ip,
     createdAt: r.created_at ? new Date(r.created_at).toISOString() : "",
+    stripeCustomerId: r.stripe_customer_id || null,
+    stripePaymentMethodId: r.stripe_payment_method_id || null,
+    setupIntentId: r.setup_intent_id || null,
+    cardBrand: r.card_brand || null,
+    cardLast4: r.card_last4 || null,
+    excessConsentText: r.excess_consent_text || null,
+    excessConsentAmount: r.excess_consent_amount == null ? null : Number(r.excess_consent_amount),
+    excessConsentAt: r.excess_consent_at ? new Date(r.excess_consent_at).toISOString() : null,
+    excessConsentIp: r.excess_consent_ip || null,
+    excessConsentUserAgent: r.excess_consent_user_agent || null,
   }
 }
 
@@ -1512,7 +1643,7 @@ function newLeaseAgreementId(): string {
 export async function createLeaseAgreement(
   input: LeaseAgreementInput,
 ): Promise<LeaseAgreement> {
-  await createLeaseAgreementsTable()
+  await ensureLeaseSchema()
   const id = newLeaseAgreementId()
   const rows = (await sql()`
     INSERT INTO lease_agreements (
@@ -1537,7 +1668,7 @@ export async function createLeaseAgreement(
 
 /** All lease agreements, newest first. */
 export async function getLeaseAgreements(): Promise<LeaseAgreement[]> {
-  await createLeaseAgreementsTable()
+  await ensureLeaseSchema()
   const rows = (await sql()`
     SELECT * FROM lease_agreements ORDER BY created_at DESC
   `) as LeaseAgreementRow[]
@@ -1545,7 +1676,7 @@ export async function getLeaseAgreements(): Promise<LeaseAgreement[]> {
 }
 
 export async function getLeaseAgreement(id: string): Promise<LeaseAgreement | null> {
-  await createLeaseAgreementsTable()
+  await ensureLeaseSchema()
   const rows = (await sql()`
     SELECT * FROM lease_agreements WHERE id = ${id}
   `) as LeaseAgreementRow[]
@@ -1556,16 +1687,86 @@ export async function signLeaseAgreement(
   id: string,
   signatureDataUrl: string,
   signedIp: string | null,
+  consent: { text: string; amount: number; userAgent: string },
 ): Promise<LeaseAgreement | null> {
-  await createLeaseAgreementsTable()
+  await ensureLeaseSchema()
+  // Only an unsigned agreement with a card on file can be signed, and the
+  // excess consent is stamped in the same statement as the signature.
   const rows = (await sql()`
     UPDATE lease_agreements
     SET status = 'signed', signature_data = ${signatureDataUrl},
-        signed_at = now(), signed_ip = ${signedIp}
-    WHERE id = ${id}
+        signed_at = now(), signed_ip = ${signedIp},
+        excess_consent_text = ${consent.text}, excess_consent_amount = ${consent.amount},
+        excess_consent_at = now(),
+        excess_consent_ip = ${signedIp}, excess_consent_user_agent = ${consent.userAgent}
+    WHERE id = ${id} AND status <> 'signed'
+      AND COALESCE(stripe_payment_method_id, '') <> ''
     RETURNING *
   `) as LeaseAgreementRow[]
   return rows[0] ? toLeaseAgreement(rows[0]) : null
+}
+
+let leaseSchema: Promise<void> | null = null
+
+/**
+ * lease_agreements plus the card-on-file / excess-consent columns. Memoised
+ * per server instance like ensureRentalProtectionSchema.
+ */
+export function ensureLeaseSchema(): Promise<void> {
+  leaseSchema ??= (async () => {
+    const db = sql()
+    await createLeaseAgreementsTable()
+    for (const col of [
+      "stripe_customer_id TEXT",
+      "stripe_payment_method_id TEXT",
+      "setup_intent_id TEXT",
+      "card_brand TEXT",
+      "card_last4 TEXT",
+      "excess_consent_text TEXT",
+      "excess_consent_amount NUMERIC",
+      "excess_consent_at TIMESTAMPTZ",
+      "excess_consent_ip TEXT",
+      "excess_consent_user_agent TEXT",
+    ]) {
+      // Fixed literals above, never user input.
+      await db.query(`ALTER TABLE lease_agreements ADD COLUMN IF NOT EXISTS ${col}`)
+    }
+  })().catch((e) => {
+    leaseSchema = null
+    throw e
+  })
+  return leaseSchema
+}
+
+/** The Stripe Customer + SetupIntent issued for an unsigned agreement's card step. */
+export async function setLeaseSetupIntent(
+  id: string,
+  customerId: string,
+  setupIntentId: string,
+): Promise<void> {
+  await ensureLeaseSchema()
+  await sql()`
+    UPDATE lease_agreements
+    SET stripe_customer_id = ${customerId}, setup_intent_id = ${setupIntentId}
+    WHERE id = ${id} AND status <> 'signed'
+  `
+}
+
+/** Records the verified card on an unsigned agreement. */
+export async function saveLeaseCard(
+  id: string,
+  card: { customerId: string; paymentMethodId: string; brand: string | null; last4: string | null },
+): Promise<boolean> {
+  await ensureLeaseSchema()
+  const rows = (await sql()`
+    UPDATE lease_agreements
+    SET stripe_customer_id = ${card.customerId},
+        stripe_payment_method_id = ${card.paymentMethodId},
+        card_brand = ${card.brand}, card_last4 = ${card.last4}
+    WHERE id = ${id} AND status <> 'signed'
+    RETURNING id
+  `) as { id: string }[]
+  return rows.length > 0
 }
 
 /* ───────────────────── Chargeback protection ───────────────────── */
@@ -2084,7 +2285,7 @@ export async function getRentalEmailLog(rentalId: string): Promise<RentalEmailLo
 
 /** The signed lease (Agreements tab) for this renter + vehicle, if one exists. */
 export async function findSignedLease(email: string, rego: string): Promise<LeaseAgreement | null> {
-  await createLeaseAgreementsTable()
+  await ensureLeaseSchema()
   const rows = (await sql()`
     SELECT * FROM lease_agreements
     WHERE lower(renter_email) = ${email.trim().toLowerCase()}
@@ -2100,6 +2301,8 @@ export async function findSignedLease(email: string, rego: string): Promise<Leas
 export interface Dispute {
   id: string
   rentalId: string | null
+  /** Set when the disputed charge was an Insurance Access Fee (accident claim). */
+  claimId: string | null
   chargeId: string | null
   customerName: string
   amount: number
@@ -2118,6 +2321,7 @@ export interface Dispute {
 interface DisputeRow {
   id: string
   rental_id: string | null
+  claim_id?: string | null
   charge_id: string | null
   customer_name: string | null
   amount: string | number
@@ -2139,6 +2343,7 @@ function toDispute(r: DisputeRow): Dispute {
   return {
     id: r.id,
     rentalId: r.rental_id,
+    claimId: r.claim_id ?? null,
     chargeId: r.charge_id,
     customerName: r.customer_name ?? "",
     amount: Number(r.amount),
@@ -2159,6 +2364,7 @@ function toDispute(r: DisputeRow): Dispute {
 export async function upsertDispute(d: {
   id: string
   rentalId: string | null
+  claimId?: string | null
   chargeId: string | null
   customerName: string
   amount: number
@@ -2168,16 +2374,18 @@ export async function upsertDispute(d: {
   dueBy: string | null
 }): Promise<{ created: boolean }> {
   await ensureRentalProtectionSchema()
+  await ensureAccidentClaimsSchema()
   // xmax = 0 only on a freshly inserted row — lets the webhook email the owner
   // once even though Stripe may deliver dispute.created more than once.
   const rows = (await sql()`
     INSERT INTO disputes (
-      id, rental_id, charge_id, customer_name, amount, currency, reason, status, due_by
+      id, rental_id, claim_id, charge_id, customer_name, amount, currency, reason, status, due_by
     ) VALUES (
-      ${d.id}, ${d.rentalId}, ${d.chargeId}, ${d.customerName}, ${d.amount},
+      ${d.id}, ${d.rentalId}, ${d.claimId ?? null}, ${d.chargeId}, ${d.customerName}, ${d.amount},
       ${d.currency}, ${d.reason}, ${d.status}, ${d.dueBy}
     )
     ON CONFLICT (id) DO UPDATE SET
+      claim_id = COALESCE(disputes.claim_id, EXCLUDED.claim_id),
       amount = EXCLUDED.amount, reason = EXCLUDED.reason,
       status = EXCLUDED.status, due_by = EXCLUDED.due_by, updated_at = now()
     RETURNING (xmax = 0) AS created
@@ -2200,6 +2408,7 @@ export async function getDisputes(includeClosed = false): Promise<Dispute[]> {
 
 export async function getDispute(id: string): Promise<Dispute | null> {
   await ensureRentalProtectionSchema()
+  await ensureAccidentClaimsSchema()
   const rows = (await sql()`SELECT * FROM disputes WHERE id = ${id}`) as DisputeRow[]
   return rows[0] ? toDispute(rows[0]) : null
 }
@@ -2223,4 +2432,550 @@ export async function markDisputeEvidenceSubmitted(id: string, status: string): 
       evidence_submitted_at = now(), updated_at = now()
     WHERE id = ${id}
   `
+}
+
+/* ───────────────────── Accident claims / Insurance Access Fee ───────────────────── */
+//
+// An admin reports an accident against a rental; the excess is charged to the
+// renter's saved card only after an admin explicitly approves it, and only
+// once (the status transition below is atomic, and the Stripe call carries a
+// per-claim idempotency key). Photos are rental_files (kind accident_photo).
+
+let accidentSchema: Promise<void> | null = null
+
+export function ensureAccidentClaimsSchema(): Promise<void> {
+  accidentSchema ??= (async () => {
+    const db = sql()
+    await ensureRentalProtectionSchema()
+    await db`
+      CREATE TABLE IF NOT EXISTS accident_claims (
+        id                   TEXT PRIMARY KEY,
+        rental_id            TEXT NOT NULL,
+        occurred_at          TIMESTAMPTZ NOT NULL,
+        location             TEXT NOT NULL DEFAULT '',
+        description          TEXT NOT NULL DEFAULT '',
+        at_fault             TEXT NOT NULL DEFAULT 'unknown',
+        third_party_details  TEXT NOT NULL DEFAULT '',
+        insurer_claim_number TEXT NOT NULL DEFAULT '',
+        photo_ids            JSONB NOT NULL DEFAULT '[]'::jsonb,
+        status               TEXT NOT NULL DEFAULT 'reported',
+        excess_amount        NUMERIC NOT NULL,
+        charge_amount        NUMERIC,
+        card_brand           TEXT,
+        card_last4           TEXT,
+        payment_intent_id    TEXT,
+        payment_link_id      TEXT,
+        payment_link_url     TEXT,
+        failure_reason       TEXT,
+        waive_note           TEXT,
+        notice_subject       TEXT,
+        notice_text          TEXT,
+        notice_sent_at       TIMESTAMPTZ,
+        approved_at          TIMESTAMPTZ,
+        charged_at           TIMESTAMPTZ,
+        created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `
+    await db`CREATE INDEX IF NOT EXISTS accident_claims_rental_idx ON accident_claims (rental_id)`
+    await db`ALTER TABLE disputes ADD COLUMN IF NOT EXISTS claim_id TEXT`
+  })().catch((e) => {
+    accidentSchema = null
+    throw e
+  })
+  return accidentSchema
+}
+
+export interface AccidentClaimInput {
+  rentalId: string
+  occurredAt: string
+  location: string
+  description: string
+  atFault: AtFault
+  thirdPartyDetails: string
+  insurerClaimNumber: string
+  photoIds: string[]
+}
+
+export interface AccidentClaim extends AccidentClaimInput {
+  id: string
+  status: ClaimStatus
+  /** The most that may be charged: the excess the renter consented to. */
+  excessAmount: number
+  chargeAmount: number | null
+  cardBrand: string | null
+  cardLast4: string | null
+  paymentIntentId: string | null
+  paymentLinkId: string | null
+  paymentLinkUrl: string | null
+  failureReason: string | null
+  waiveNote: string | null
+  noticeSubject: string | null
+  noticeText: string | null
+  noticeSentAt: string | null
+  approvedAt: string | null
+  chargedAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+interface AccidentClaimRow {
+  id: string
+  rental_id: string
+  occurred_at: string | Date
+  location: string
+  description: string
+  at_fault: AtFault
+  third_party_details: string
+  insurer_claim_number: string
+  photo_ids: unknown
+  status: ClaimStatus
+  excess_amount: string | number
+  charge_amount: string | number | null
+  card_brand: string | null
+  card_last4: string | null
+  payment_intent_id: string | null
+  payment_link_id: string | null
+  payment_link_url: string | null
+  failure_reason: string | null
+  waive_note: string | null
+  notice_subject: string | null
+  notice_text: string | null
+  notice_sent_at: string | Date | null
+  approved_at: string | Date | null
+  charged_at: string | Date | null
+  created_at: string | Date
+  updated_at: string | Date
+}
+
+function toClaim(r: AccidentClaimRow): AccidentClaim {
+  return {
+    id: r.id,
+    rentalId: r.rental_id,
+    occurredAt: new Date(r.occurred_at).toISOString(),
+    location: r.location,
+    description: r.description,
+    atFault: r.at_fault,
+    thirdPartyDetails: r.third_party_details,
+    insurerClaimNumber: r.insurer_claim_number,
+    photoIds: Array.isArray(r.photo_ids) ? r.photo_ids.map(String) : [],
+    status: r.status,
+    excessAmount: Number(r.excess_amount),
+    chargeAmount: r.charge_amount == null ? null : Number(r.charge_amount),
+    cardBrand: r.card_brand,
+    cardLast4: r.card_last4,
+    paymentIntentId: r.payment_intent_id,
+    paymentLinkId: r.payment_link_id,
+    paymentLinkUrl: r.payment_link_url,
+    failureReason: r.failure_reason,
+    waiveNote: r.waive_note,
+    noticeSubject: r.notice_subject,
+    noticeText: r.notice_text,
+    noticeSentAt: iso(r.notice_sent_at),
+    approvedAt: iso(r.approved_at),
+    chargedAt: iso(r.charged_at),
+    createdAt: iso(r.created_at) ?? "",
+    updatedAt: iso(r.updated_at) ?? "",
+  }
+}
+
+export async function createAccidentClaim(
+  input: AccidentClaimInput & { excessAmount: number },
+): Promise<AccidentClaim> {
+  await ensureAccidentClaimsSchema()
+  const rows = (await sql()`
+    INSERT INTO accident_claims (
+      id, rental_id, occurred_at, location, description, at_fault,
+      third_party_details, insurer_claim_number, photo_ids, excess_amount
+    ) VALUES (
+      ${shortId("claim")}, ${input.rentalId}, ${input.occurredAt}, ${input.location},
+      ${input.description}, ${input.atFault}, ${input.thirdPartyDetails},
+      ${input.insurerClaimNumber}, ${JSON.stringify(input.photoIds)}::jsonb,
+      ${input.excessAmount}
+    )
+    RETURNING *
+  `) as AccidentClaimRow[]
+  return toClaim(rows[0])
+}
+
+export async function getAccidentClaims(rentalId?: string): Promise<AccidentClaim[]> {
+  await ensureAccidentClaimsSchema()
+  const rows = (rentalId
+    ? await sql()`SELECT * FROM accident_claims WHERE rental_id = ${rentalId} ORDER BY created_at DESC`
+    : await sql()`SELECT * FROM accident_claims ORDER BY created_at DESC`) as AccidentClaimRow[]
+  return rows.map(toClaim)
+}
+
+export async function getAccidentClaim(id: string): Promise<AccidentClaim | null> {
+  await ensureAccidentClaimsSchema()
+  const rows = (await sql()`SELECT * FROM accident_claims WHERE id = ${id}`) as AccidentClaimRow[]
+  return rows[0] ? toClaim(rows[0]) : null
+}
+
+/** Rental ids with a claim that could still be charged — their card must stay on file. */
+export async function hasOpenAccidentClaim(rentalId: string): Promise<boolean> {
+  await ensureAccidentClaimsSchema()
+  const rows = (await sql()`
+    SELECT 1 FROM accident_claims
+    WHERE rental_id = ${rentalId} AND status = ANY(${OPEN_CLAIM_STATUSES})
+    LIMIT 1
+  `) as unknown[]
+  return rows.length > 0
+}
+
+/** Edits the report while it is still being assessed (before any charge). */
+export async function updateAccidentClaimDetails(
+  id: string,
+  input: Omit<AccidentClaimInput, "rentalId">,
+): Promise<AccidentClaim | null> {
+  await ensureAccidentClaimsSchema()
+  const rows = (await sql()`
+    UPDATE accident_claims SET
+      occurred_at = ${input.occurredAt}, location = ${input.location},
+      description = ${input.description}, at_fault = ${input.atFault},
+      third_party_details = ${input.thirdPartyDetails},
+      insurer_claim_number = ${input.insurerClaimNumber},
+      photo_ids = ${JSON.stringify(input.photoIds)}::jsonb, updated_at = now()
+    WHERE id = ${id} AND status IN ('reported', 'under_review')
+    RETURNING *
+  `) as AccidentClaimRow[]
+  return rows[0] ? toClaim(rows[0]) : null
+}
+
+export async function markClaimUnderReview(id: string): Promise<AccidentClaim | null> {
+  await ensureAccidentClaimsSchema()
+  const rows = (await sql()`
+    UPDATE accident_claims SET status = 'under_review', updated_at = now()
+    WHERE id = ${id} AND status = 'reported'
+    RETURNING *
+  `) as AccidentClaimRow[]
+  return rows[0] ? toClaim(rows[0]) : null
+}
+
+/**
+ * The single gate in front of the Stripe charge: only one request can move a
+ * claim from reported / under_review to charge_approved, so a double click or
+ * two admins at once can never start two charges.
+ */
+export async function approveClaimCharge(
+  id: string,
+  a: { amount: number; cardBrand: string | null; cardLast4: string | null },
+): Promise<{ claim: AccidentClaim; previousStatus: ClaimStatus } | null> {
+  await ensureAccidentClaimsSchema()
+  const rows = (await sql()`
+    WITH prev AS (
+      SELECT status FROM accident_claims
+      WHERE id = ${id} AND status IN ('reported', 'under_review')
+      FOR UPDATE
+    )
+    UPDATE accident_claims c SET
+      status = 'charge_approved', charge_amount = ${a.amount},
+      card_brand = ${a.cardBrand}, card_last4 = ${a.cardLast4},
+      approved_at = now(), updated_at = now()
+    FROM prev
+    WHERE c.id = ${id}
+    RETURNING c.*, prev.status AS previous_status
+  `) as (AccidentClaimRow & { previous_status: ClaimStatus })[]
+  return rows[0] ? { claim: toClaim(rows[0]), previousStatus: rows[0].previous_status } : null
+}
+
+/** Undo an approval when the notice email could not be sent (nothing charged). */
+export async function revertClaimApproval(id: string, status: ClaimStatus): Promise<void> {
+  await sql()`
+    UPDATE accident_claims
+    SET status = ${status}, charge_amount = NULL, approved_at = NULL, updated_at = now()
+    WHERE id = ${id} AND status = 'charge_approved' AND payment_intent_id IS NULL
+  `
+}
+
+export async function recordClaimNotice(id: string, subject: string, text: string): Promise<void> {
+  await sql()`
+    UPDATE accident_claims
+    SET notice_subject = ${subject}, notice_text = ${text}, notice_sent_at = now(), updated_at = now()
+    WHERE id = ${id}
+  `
+}
+
+export async function setClaimPaymentIntent(id: string, paymentIntentId: string): Promise<void> {
+  await sql()`
+    UPDATE accident_claims SET payment_intent_id = ${paymentIntentId}, updated_at = now()
+    WHERE id = ${id} AND status <> 'charged'
+  `
+}
+
+/** Money received — from the off-session charge or the fallback payment link. */
+export async function markClaimCharged(
+  id: string,
+  paymentIntentId: string,
+  amount: number,
+): Promise<AccidentClaim | null> {
+  await ensureAccidentClaimsSchema()
+  const rows = (await sql()`
+    UPDATE accident_claims SET
+      status = 'charged', payment_intent_id = ${paymentIntentId},
+      charge_amount = ${amount}, failure_reason = NULL,
+      charged_at = now(), updated_at = now()
+    WHERE id = ${id} AND status <> 'charged'
+    RETURNING *
+  `) as AccidentClaimRow[]
+  return rows[0] ? toClaim(rows[0]) : null
+}
+
+export async function markClaimChargeFailed(
+  id: string,
+  f: { paymentIntentId: string | null; reason: string },
+): Promise<AccidentClaim | null> {
+  await ensureAccidentClaimsSchema()
+  const rows = (await sql()`
+    UPDATE accident_claims SET
+      status = 'charge_failed', failure_reason = ${f.reason},
+      payment_intent_id = COALESCE(${f.paymentIntentId}, payment_intent_id),
+      updated_at = now()
+    WHERE id = ${id} AND status = 'charge_approved'
+    RETURNING *
+  `) as AccidentClaimRow[]
+  return rows[0] ? toClaim(rows[0]) : null
+}
+
+export async function setClaimPaymentLink(id: string, linkId: string, url: string): Promise<void> {
+  await sql()`
+    UPDATE accident_claims SET payment_link_id = ${linkId}, payment_link_url = ${url}, updated_at = now()
+    WHERE id = ${id}
+  `
+}
+
+export async function waiveClaim(id: string, note: string): Promise<AccidentClaim | null> {
+  await ensureAccidentClaimsSchema()
+  const rows = (await sql()`
+    UPDATE accident_claims SET status = 'waived', waive_note = ${note}, updated_at = now()
+    WHERE id = ${id} AND status IN ('reported', 'under_review', 'charge_failed')
+    RETURNING *
+  `) as AccidentClaimRow[]
+  return rows[0] ? toClaim(rows[0]) : null
+}
+
+/**
+ * The card / BECS checkout rental for the same renter + car, if any — its
+ * Stripe Customer is reused for the lease's card on file, so one renter does
+ * not end up with two customers.
+ */
+export async function findStripeRentalFor(
+  email: string,
+  rego: string,
+): Promise<RentalAgreement | null> {
+  await ensureRentalProtectionSchema()
+  const rows = (await sql()`
+    SELECT * FROM rental_agreements
+    WHERE lower(customer_email) = ${email.trim().toLowerCase()}
+      AND upper(vehicle_rego) = ${rego.trim().toUpperCase()}
+      AND COALESCE(stripe_customer_id, '') <> ''
+      AND id NOT LIKE 'lease-%'
+      AND status IN ('active', 'pending_payment')
+    ORDER BY start_date DESC LIMIT 1
+  `) as RentalAgreementRow[]
+  return rows[0] ? toRentalAgreement(rows[0]) : null
+}
+
+/** Card details on a rental row created from a signed lease. */
+export async function setRentalCard(
+  id: string,
+  c: { customerId: string; paymentMethodId: string; brand: string | null; last4: string | null },
+): Promise<void> {
+  await ensureRentalProtectionSchema()
+  await sql()`
+    UPDATE rental_agreements SET
+      stripe_customer_id = ${c.customerId}, stripe_payment_method_id = ${c.paymentMethodId},
+      card_brand = ${c.brand}, card_last4 = ${c.last4}
+    WHERE id = ${id}
+  `
+}
+
+/* ───────────────────── Weekly AI agents ───────────────────── */
+//
+// The agents (src/lib/agents) only ever READ business data. The one table they
+// write is agent_reports, their own output.
+
+/** Create agent_reports if absent. Re-running a week overwrites its row. */
+export async function createAgentReportsTable(): Promise<void> {
+  await sql()`
+    CREATE TABLE IF NOT EXISTS agent_reports (
+      id           TEXT PRIMARY KEY,
+      agent_id     TEXT NOT NULL,
+      week_start   DATE NOT NULL,
+      facts        JSONB NOT NULL DEFAULT '{}'::jsonb,
+      report       TEXT NOT NULL DEFAULT '',
+      status       TEXT NOT NULL DEFAULT 'ok',
+      generated_by TEXT,
+      created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (agent_id, week_start)
+    )
+  `
+}
+
+let agentReportsReady: Promise<void> | null = null
+
+export function ensureAgentReportsTable(): Promise<void> {
+  agentReportsReady ??= createAgentReportsTable().catch((e) => {
+    agentReportsReady = null
+    throw e
+  })
+  return agentReportsReady
+}
+
+export interface AgentReportRow {
+  agentId: string
+  weekStart: string
+  facts: unknown
+  report: string
+  status: "ok" | "error"
+  generatedBy: string | null
+  createdAt: string
+}
+
+export async function upsertAgentReport(r: {
+  agentId: string
+  weekStart: string
+  facts: unknown
+  report: string
+  status: "ok" | "error"
+  generatedBy: string
+}): Promise<void> {
+  await ensureAgentReportsTable()
+  const facts = JSON.stringify(r.facts ?? {})
+  await sql()`
+    INSERT INTO agent_reports (id, agent_id, week_start, facts, report, status, generated_by)
+    VALUES (
+      ${`${r.agentId}:${r.weekStart}`}, ${r.agentId}, ${r.weekStart}::date,
+      ${facts}::jsonb, ${r.report}, ${r.status}, ${r.generatedBy}
+    )
+    ON CONFLICT (agent_id, week_start) DO UPDATE SET
+      facts = EXCLUDED.facts, report = EXCLUDED.report, status = EXCLUDED.status,
+      generated_by = EXCLUDED.generated_by, created_at = now()
+  `
+}
+
+/** Weeks that have at least one report, newest first ("YYYY-MM-DD"). */
+export async function getAgentReportWeeks(): Promise<string[]> {
+  await ensureAgentReportsTable()
+  const rows = (await sql()`
+    SELECT DISTINCT to_char(week_start, 'YYYY-MM-DD') AS w
+    FROM agent_reports ORDER BY w DESC LIMIT 104
+  `) as { w: string }[]
+  return rows.map((r) => r.w)
+}
+
+export async function getAgentReports(weekStart: string): Promise<AgentReportRow[]> {
+  await ensureAgentReportsTable()
+  const rows = (await sql()`
+    SELECT agent_id, to_char(week_start, 'YYYY-MM-DD') AS week_start, facts,
+           report, status, generated_by, created_at
+    FROM agent_reports WHERE week_start = ${weekStart}::date ORDER BY agent_id
+  `) as {
+    agent_id: string
+    week_start: string
+    facts: unknown
+    report: string
+    status: string
+    generated_by: string | null
+    created_at: string | Date
+  }[]
+  return rows.map((r) => ({
+    agentId: r.agent_id,
+    weekStart: r.week_start,
+    facts: r.facts,
+    report: r.report,
+    status: r.status === "error" ? "error" : "ok",
+    generatedBy: r.generated_by,
+    createdAt: new Date(r.created_at).toISOString(),
+  }))
+}
+
+/** Fleet agent: every car without photo data, plus compliance dates. */
+export interface FleetAgentVehicle {
+  id: string
+  name: string
+  rego: string
+  status: RentalVehicle["status"]
+  weeklyRate: number
+  statusChangedAt: string | null
+  regoExpiry: string
+  ctpExpiry: string
+  insuranceExpiry: string
+  nextServiceDate: string
+}
+
+export async function getFleetForAgent(): Promise<FleetAgentVehicle[]> {
+  await ensureVehicleCompliance()
+  const rows = (await sql()`
+    SELECT id, name, rego, status, available, weekly_rate, status_changed_at,
+           rego_expiry, ctp_expiry, insurance_expiry, next_service_date
+    FROM vehicles ORDER BY sort_order ASC, created_at ASC
+  `) as {
+    id: string
+    name: string
+    rego: string | null
+    status: string | null
+    available: boolean
+    weekly_rate: string | number
+    status_changed_at: string | Date | null
+    rego_expiry: string | Date | null
+    ctp_expiry: string | Date | null
+    insurance_expiry: string | Date | null
+    next_service_date: string | Date | null
+  }[]
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    rego: r.rego ?? "",
+    status: r.status ? parseVehicleStatus(r.status) : r.available ? "available" : "hidden",
+    weeklyRate: Number(r.weekly_rate),
+    statusChangedAt: iso(r.status_changed_at),
+    regoExpiry: dateOnly(r.rego_expiry),
+    ctpExpiry: dateOnly(r.ctp_expiry),
+    insuranceExpiry: dateOnly(r.insurance_expiry),
+    nextServiceDate: dateOnly(r.next_service_date),
+  }))
+}
+
+/**
+ * Legacy rent records from one-off card payments (active_rentals). Their
+ * next_due_date is set once, a week after the payment, and never moves.
+ */
+export async function getLegacyRentRecords(): Promise<ActiveRental[]> {
+  try {
+    const rows = (await sql()`
+      SELECT * FROM active_rentals WHERE status = 'active'
+    `) as ActiveRentalRow[]
+    return rows.map(toActiveRental)
+  } catch (e) {
+    if (/does not exist/.test((e as Error)?.message ?? "")) return []
+    throw e
+  }
+}
+
+/** Amounts recorded as still owing on a return checklist. */
+export async function getReturnAmountsOwed(): Promise<
+  { rentalId: string; customerName: string; vehicleRego: string; amountOwed: number; recordedAt: string }[]
+> {
+  await ensureRentalProtectionSchema()
+  const rows = (await sql()`
+    SELECT e.rental_id, e.amount_owed, e.recorded_at, r.customer_name, r.vehicle_rego
+    FROM rental_evidence e
+    LEFT JOIN rental_agreements r ON r.id = e.rental_id
+    WHERE e.kind = 'return' AND e.amount_owed > 0
+    ORDER BY e.recorded_at DESC
+  `) as {
+    rental_id: string
+    amount_owed: string | number
+    recorded_at: string | Date
+    customer_name: string | null
+    vehicle_rego: string | null
+  }[]
+  return rows.map((r) => ({
+    rentalId: r.rental_id,
+    customerName: r.customer_name ?? "Unknown",
+    vehicleRego: r.vehicle_rego ?? "",
+    amountOwed: Number(r.amount_owed),
+    recordedAt: new Date(r.recorded_at).toISOString(),
+  }))
 }

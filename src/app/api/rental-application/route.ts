@@ -255,7 +255,7 @@ export async function POST(req: Request) {
       ["Payment", "Weekly in advance"],
       ["Minimum period", "4 weeks"],
       ["Security bond", "Refunded at end of rental"],
-      ["Insurance excess", "$1,300 AUD"],
+      ["Insurance Access Fee", "$1,250 AUD"],
       ["Road assistance", "Included"],
       ["Maintenance", "Included"],
     ]

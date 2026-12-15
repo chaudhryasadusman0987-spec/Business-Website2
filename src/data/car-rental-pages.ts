@@ -29,7 +29,7 @@ export const RENTAL_SPEC: { label: string; value: string }[] = [
   { label: "Payment", value: "Weekly, in advance" },
   { label: "Minimum term", value: "4 weeks, then week to week" },
   { label: "Security bond", value: "Refunded at the end" },
-  { label: "Insurance excess", value: "$1,300 AUD" },
+  { label: "Insurance Access Fee", value: "$1,250 AUD" },
   { label: "Roadside assistance", value: "Included" },
   { label: "Servicing & maintenance", value: "Included" },
 ]
@@ -109,7 +109,7 @@ export const longTermFaqs: RentalFaq[] = [
   },
   {
     q: "What does the weekly price include?",
-    a: "Servicing and maintenance, comprehensive insurance (subject to the $1,300 insurance excess), roadside assistance for faults that are not yours, unlimited kilometres under normal use and a full tank at pickup.",
+    a: "Servicing and maintenance, comprehensive insurance (subject to the $1,250 Insurance Access Fee), roadside assistance for faults that are not yours, unlimited kilometres under normal use and a full tank at pickup.",
   },
   {
     q: "What is not included?",
@@ -171,7 +171,7 @@ export const rentalSuburbs: RentalSuburb[] = [
         heading: "Built for driving across the southside",
         body: [
           "From Sunnybank you're close to the Pacific Motorway, the Gateway and Logan Road, so trips to the CBD, the airport or the Gold Coast are straightforward. Kilometres are unlimited under normal use and the car stays yours for the whole rental, so there's no handing it back each evening.",
-          "Every car comes serviced, insured (subject to the $1,300 excess) and covered by roadside assistance. You put fuel in it and drive. Tolls and fines are yours, and the car needs to stay within 100 km of Brisbane unless we agree otherwise.",
+          "Every car comes serviced, insured (subject to the $1,250 Insurance Access Fee) and covered by roadside assistance. You put fuel in it and drive. Tolls and fines are yours, and the car needs to stay within 100 km of Brisbane unless we agree otherwise.",
         ],
       },
       {
@@ -223,7 +223,7 @@ export const rentalSuburbs: RentalSuburb[] = [
         heading: "Getting around from Calamvale",
         body: [
           "Compton Road and Beaudesert Road connect Calamvale to the Logan Motorway and the Pacific Motorway, so Brisbane's southside, Logan and the Gold Coast are all within easy reach. Kilometres are unlimited under normal use, and servicing, maintenance and roadside assistance are included.",
-          "The weekly price covers insurance, subject to a $1,300 excess. Fuel, tolls and fines are your responsibility. The Logan Motorway is tolled, so check your toll account if you use it often.",
+          "The weekly price covers insurance, subject to a $1,250 Insurance Access Fee. Fuel, tolls and fines are your responsibility. The Logan Motorway is tolled, so check your toll account if you use it often.",
         ],
       },
       {

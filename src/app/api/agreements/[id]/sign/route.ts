@@ -1,5 +1,14 @@
 import { NextResponse } from "next/server"
-import { getLeaseAgreement, signLeaseAgreement, insertRentalAgreement } from "@/lib/db"
+import {
+  findStripeRentalFor,
+  getLeaseAgreement,
+  signLeaseAgreement,
+  insertRentalAgreement,
+  setRentalCard,
+} from "@/lib/db"
+import { requestIp } from "@/lib/stripe-server"
+import { excessConsentSentence } from "@/lib/insurance-excess"
+import { leaseExcessAmount } from "@/lib/insurance-excess-server"
 import { sendEmail, type EmailAttachment } from "@/lib/mailer"
 import { SITE_EMAIL } from "@/data/site"
 import { generateLeaseAgreementPdf } from "@/lib/generateLeaseAgreement"
@@ -12,9 +21,18 @@ export async function POST(
   { params }: { params: { id: string } },
 ) {
   try {
-    const { signatureDataUrl } = await req.json()
+    const { signatureDataUrl, excessConsent } = await req.json()
     if (!signatureDataUrl || typeof signatureDataUrl !== "string") {
       return NextResponse.json({ error: "Signature is required." }, { status: 400 })
+    }
+    if (!signatureDataUrl.startsWith("data:image/png;base64,") || signatureDataUrl.length > 1_000_000) {
+      return NextResponse.json({ error: "Invalid signature image." }, { status: 400 })
+    }
+    if (excessConsent !== true) {
+      return NextResponse.json(
+        { error: "Please tick the Insurance Access Fee authorisation to continue." },
+        { status: 400 },
+      )
     }
 
     const existing = await getLeaseAgreement(params.id)
@@ -25,12 +43,26 @@ export async function POST(
       return NextResponse.json({ success: true, alreadySigned: true })
     }
 
-    const forwardedFor = req.headers.get("x-forwarded-for")
-    const signedIp = forwardedFor ? forwardedFor.split(",")[0].trim() : null
+    // A card must be on file before signing — for every renter, including
+    // BECS / PayID ones — so an approved excess claim has something to charge.
+    if (!existing.stripePaymentMethodId) {
+      return NextResponse.json(
+        { error: "Please save a card before signing." },
+        { status: 400 },
+      )
+    }
 
-    const agreement = await signLeaseAgreement(params.id, signatureDataUrl, signedIp)
+    const signedIp = requestIp(req)
+    // The consent text is rebuilt here from the agreement's own amount, never
+    // taken from the browser.
+    const excessAmount = await leaseExcessAmount(existing)
+    const agreement = await signLeaseAgreement(params.id, signatureDataUrl, signedIp, {
+      text: excessConsentSentence(excessAmount),
+      amount: excessAmount,
+      userAgent: (req.headers.get("user-agent") || "").slice(0, 500),
+    })
     if (!agreement) {
-      return NextResponse.json({ error: "Agreement not found" }, { status: 404 })
+      return NextResponse.json({ error: "Agreement could not be signed — refresh and try again." }, { status: 409 })
     }
 
     const base64 = signatureDataUrl.split(",")[1] || ""
@@ -55,11 +87,16 @@ export async function POST(
       odometerStart: agreement.odometerStart,
       weeklyRent: agreement.weeklyRent,
       securityDeposit: agreement.securityDeposit,
-      insuranceAccessFee: agreement.insuranceAccessFee,
+      insuranceAccessFee: excessAmount,
       startDate: agreement.startDate,
       startTime: agreement.startTime,
       signatureImageBytes: new Uint8Array(sigBytes),
       signedAt: signedAtLabel,
+      excessConsentText: agreement.excessConsentText,
+      excessConsentAt: agreement.excessConsentAt,
+      excessConsentIp: agreement.excessConsentIp,
+      cardBrand: agreement.cardBrand,
+      cardLast4: agreement.cardLast4,
     })
 
     // Signing here has no relation to the Stripe subscription flow, so
@@ -84,6 +121,19 @@ export async function POST(
         stripeSubscriptionId: "",
         stripePaymentMethodId: "",
       })
+      // The card on file belongs on the rental too — unless the renter also
+      // has an online-checkout rental, which already owns this Stripe
+      // customer (two rows on one customer would confuse receipt/dispute
+      // matching). The excess card is then found through the signed lease.
+      const linked = await findStripeRentalFor(agreement.renterEmail, agreement.rego).catch(() => null)
+      if (!linked && agreement.stripeCustomerId && agreement.stripePaymentMethodId) {
+        await setRentalCard(`lease-${agreement.id}`, {
+          customerId: agreement.stripeCustomerId,
+          paymentMethodId: agreement.stripePaymentMethodId,
+          brand: agreement.cardBrand,
+          last4: agreement.cardLast4,
+        })
+      }
     } catch (e) {
       console.error("Active rental record failed:", e)
     }

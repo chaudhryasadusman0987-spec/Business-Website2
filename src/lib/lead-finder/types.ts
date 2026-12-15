@@ -75,6 +75,8 @@ export interface SearchRequest {
   location?: string; // old name for city
   minReviews?: number;
   includeWeakSites?: boolean;
+  /** Keep only mobile numbers (the ones WhatsApp can reach). Default true. */
+  mobileOnly?: boolean;
   limit?: number;
 }
 

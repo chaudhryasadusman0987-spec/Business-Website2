@@ -2,7 +2,9 @@ import { NextResponse } from "next/server"
 import { sendRentalEmail } from "@/lib/rental-mail"
 import { escapeHtml as esc } from "@/lib/html"
 import {
+  findSignedLease,
   getRentalAgreement,
+  hasOpenAccidentClaim,
   getRentalEvidence,
   getRentalFile,
   markRentalAgreementReturned,
@@ -48,12 +50,21 @@ export async function POST(req: Request) {
       }
     }
 
-    // Detach the payment method entirely — removes the saved card/bank details.
-    if (agreement.stripePaymentMethodId) {
-      try {
-        await stripe.paymentMethods.detach(agreement.stripePaymentMethodId)
-      } catch (e) {
-        console.error("Detach payment method error:", e)
+    // Detach the saved card/bank details — including the Insurance Access Fee
+    // card from the signed lease — unless an accident claim is still open,
+    // in which case the card stays until the claim is charged or waived.
+    const openClaim = await hasOpenAccidentClaim(agreement.id).catch(() => true)
+    if (!openClaim) {
+      const lease = await findSignedLease(agreement.customerEmail, agreement.vehicleRego).catch(() => null)
+      const pms = new Set(
+        [agreement.stripePaymentMethodId, lease?.stripePaymentMethodId].filter((x): x is string => !!x),
+      )
+      for (const pm of Array.from(pms)) {
+        try {
+          await stripe.paymentMethods.detach(pm)
+        } catch (e) {
+          console.error("Detach payment method error:", e)
+        }
       }
     }
 

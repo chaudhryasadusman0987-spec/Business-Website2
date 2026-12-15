@@ -102,10 +102,33 @@ export function suburbFromAddress(address: string): string {
   return (last ?? parts[parts.length - 1] ?? '').replace(/\s*\b\w*\d\w*\b/g, '').trim();
 }
 
-/** Mobile numbers (per country, see countries.ts) are the ones that can receive WhatsApp. */
-export function whatsappNumberFrom(intlPhone: string | null | undefined): string | null {
+/** "+61 494 421 150" -> "+61494421150", "0494 421 150" -> "0494421150". */
+export function normalisePhone(phone: string): string {
+  const t = phone.trim();
+  return (t.startsWith('+') ? '+' : '') + t.replace(/\D/g, '');
+}
+
+/** Australian mobile: the normalised number starts with +614 or 04. */
+export function isAustralianMobile(phone: string | null | undefined): boolean {
+  if (!phone) return false;
+  const n = normalisePhone(phone);
+  return n.startsWith('+614') || n.startsWith('04');
+}
+
+/**
+ * Mobile numbers are the ones that can receive WhatsApp. Australian numbers
+ * use isAustralianMobile (international or national format); other countries
+ * use their pattern in countries.ts. Returns the international digits, or null.
+ */
+export function whatsappNumberFrom(
+  intlPhone: string | null | undefined,
+  nationalPhone?: string | null,
+): string | null {
   if (!intlPhone) return null;
   const digits = intlPhone.replace(/\D/g, '');
+  if (digits.startsWith('61')) {
+    return isAustralianMobile(intlPhone) || isAustralianMobile(nationalPhone) ? digits : null;
+  }
   return COUNTRIES.some((c) => c.mobile.test(digits)) ? digits : null;
 }
 
@@ -129,7 +152,7 @@ export function toLead(p: any): Lead {
     category: p.primaryTypeDisplayName?.text ?? null,
     phone: p.nationalPhoneNumber ?? null,
     intlPhone: p.internationalPhoneNumber ?? null,
-    whatsappNumber: whatsappNumberFrom(p.internationalPhoneNumber),
+    whatsappNumber: whatsappNumberFrom(p.internationalPhoneNumber, p.nationalPhoneNumber),
     mapsUrl: p.googleMapsUri ?? null,
     website: p.websiteUri ?? null,
     websiteStatus: 'none',

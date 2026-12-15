@@ -2,6 +2,7 @@ import Stripe from "stripe"
 import { NextResponse } from "next/server"
 import {
   findSignedLease,
+  getAccidentClaim,
   getDispute,
   getRentalAgreement,
   getRentalEmailLog,
@@ -16,6 +17,7 @@ import {
 import { stripeClient } from "@/lib/stripe-server"
 import { generateLeaseAgreementPdf } from "@/lib/generateLeaseAgreement"
 import { buildEvidencePackPdf, type PaymentHistoryEntry } from "@/lib/rental-evidence-pdf"
+import { cardOnFileForRental } from "@/lib/insurance-excess-server"
 
 export const runtime = "nodejs"
 export const maxDuration = 60
@@ -100,19 +102,34 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
       })
     }
 
+    // Insurance Access Fee dispute: the accident report, its photos, insurer
+    // claim number, the consent the renter ticked and the notice they were sent.
+    const claim = dispute.claimId ? await getAccidentClaim(dispute.claimId) : null
+    const card = claim ? await cardOnFileForRental(rental) : null
+    const excessClaim = claim
+      ? {
+          claim,
+          photos: await loadFiles(claim.photoIds),
+          consent: card?.consent ?? null,
+          card:
+            [claim.cardBrand, claim.cardLast4 && `ending ${claim.cardLast4}`].filter(Boolean).join(" ") ||
+            "Paid by payment link",
+        }
+      : null
+
     // Fit under Stripe's combined limit by shrinking the photo budget if needed.
     const fixedBytes = (leasePdf?.length ?? 0) + 60_000
     let budget = Math.min(3_200_000, STRIPE_EVIDENCE_LIMIT - fixedBytes - 300_000)
     let built = await buildEvidencePackPdf(
       { rental, disputeId: dispute.id, disputeReason: dispute.reason, disputeAmount: dispute.amount,
-        licenceFiles, pickup, returned, payments, emails, signedLeaseAttached: !!leasePdf },
+        licenceFiles, pickup, returned, payments, emails, signedLeaseAttached: !!leasePdf, excessClaim },
       Math.max(0, budget),
     )
     while (built.pdf.length + fixedBytes > STRIPE_EVIDENCE_LIMIT && budget > 0) {
       budget = Math.floor(budget / 2) - 1
       built = await buildEvidencePackPdf(
         { rental, disputeId: dispute.id, disputeReason: dispute.reason, disputeAmount: dispute.amount,
-          licenceFiles, pickup, returned, payments, emails, signedLeaseAttached: !!leasePdf },
+          licenceFiles, pickup, returned, payments, emails, signedLeaseAttached: !!leasePdf, excessClaim },
         Math.max(0, budget),
       )
     }
@@ -178,6 +195,34 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
           : ""),
     }
 
+    if (claim) {
+      // The weekly-rent wording above does not describe this charge.
+      const consent = card?.consent
+      stripeEvidence.product_description =
+        `Insurance Access Fee (insurance excess) of $${(claim.chargeAmount ?? dispute.amount).toFixed(2)} for an accident ` +
+        `on ${day(claim.occurredAt)} while renting ${rental.vehicleName} (rego ${rental.vehicleRego}). ` +
+        `Insurer claim number: ${claim.insurerClaimNumber || "n/a"}.`
+      stripeEvidence.access_activity_log = [
+        consent
+          ? `Customer ticked the Insurance Access Fee authorisation at ${consent.at ?? "-"} from IP ${consent.ip ?? "-"}: "${consent.text.split("\n")[0]}"`
+          : "No consent record on file.",
+        `Card saved with 3D Secure for off-session use before the lease was signed.`,
+        `Accident reported ${claim.createdAt}; notice emailed to the customer ${claim.noticeSentAt ?? "-"} before charging.`,
+      ].join("\n")
+      delete stripeEvidence.cancellation_policy_disclosure
+      delete stripeEvidence.cancellation_rebuttal
+      stripeEvidence.refund_policy_disclosure =
+        "The Insurance Access Fee is payable when the renter is at fault in an accident, or does not provide the " +
+        "third-party details required under the rental terms. It is not refundable once the claim is assessed."
+      stripeEvidence.uncategorized_text =
+        `Full evidence pack attached (service documentation): signed lease with the card authorisation, the consent ` +
+        `record (timestamp and IP), the accident report (${claim.photoIds.length} photo(s)), insurer claim number ` +
+        `${claim.insurerClaimNumber || "n/a"}, and the notice email sent before charging ("${claim.noticeSubject ?? "-"}").` +
+        ` At fault: ${claim.atFault}. Third-party details provided: ${claim.thirdPartyDetails ? "yes" : "no"}.`
+      if (consent?.ip) stripeEvidence.customer_purchase_ip = consent.ip
+      stripeEvidence.service_date = day(claim.occurredAt)
+    }
+
     await stripe.disputes.update(dispute.id, { evidence: stripeEvidence, submit: false })
 
     const packFileId = await insertRentalFile({
@@ -196,6 +241,12 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
       warnings.push(`3D Secure result is "${rental.threeDsResult ?? "none"}", not "authenticated".`)
     if (!leasePdf) warnings.push("No signed lease found in the Agreements tab for this renter + rego.")
     if (rental.nameCheck === "mismatch") warnings.push("Cardholder name differs from licence name.")
+    if (claim) {
+      if (!card?.consent) warnings.push("No Insurance Access Fee consent record found for this renter.")
+      if (!claim.noticeSentAt) warnings.push("No notice email recorded on the accident claim.")
+      if (!claim.photoIds.length) warnings.push("No accident photos on the claim.")
+      if (!claim.insurerClaimNumber) warnings.push("No insurer claim number on the accident claim.")
+    }
     if (built.omittedPhotos) warnings.push(`${built.omittedPhotos} photo(s) left out to stay under Stripe's 4.5MB limit.`)
 
     const summary = {

@@ -3,7 +3,7 @@ import { getRentalAgreement, insertRentalFile } from "@/lib/db"
 
 export const runtime = "nodejs"
 
-const KINDS = ["pickup_photo", "return_photo", "pickup_signature", "return_signature"]
+const KINDS = ["pickup_photo", "return_photo", "pickup_signature", "return_signature", "accident_photo"]
 const MAX_BYTES = 3 * 1024 * 1024
 
 // Admin-only (middleware). One checklist photo or signature per request — the

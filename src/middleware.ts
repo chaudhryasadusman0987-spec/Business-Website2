@@ -33,10 +33,26 @@ const PROTECTED: { path: RegExp; methods: string[]; roles: AdminRole[] }[] = [
   { path: /^\/api\/rental-files\/[\w-]+$/, methods: ["GET"], roles: BOTH },
   { path: /^\/api\/disputes$/, methods: ["GET"], roles: BOTH },
   { path: /^\/api\/disputes\/[\w-]+\/(build|submit)$/, methods: ["POST"], roles: BOTH },
+  // Accident claims / Insurance Access Fee — report, review, approve & charge, waive.
+  { path: /^\/api\/accident-claims$/, methods: ["GET", "POST"], roles: BOTH },
+  { path: /^\/api\/accident-claims\/[\w-]+$/, methods: ["GET", "POST"], roles: BOTH },
   // Lead finder (prospecting) — its own separate login (LEAD_FINDER_PASSWORD),
   // the dashboard logins do not open it.
   { path: /^\/api\/lead-finder\/(search|saved)$/, methods: ["GET", "POST", "DELETE"], roles: LEAD_FINDER },
+  // Weekly AI agents — finance data, so admin only (not the rental login).
+  // The Vercel cron's CRON_SECRET request is let through in needsAdmin().
+  { path: /^\/api\/agents(\/.*)?$/, methods: ["GET", "POST", "PUT", "PATCH", "DELETE"], roles: ADMIN },
 ]
+
+/** Vercel cron calls carry `Authorization: Bearer ${CRON_SECRET}`. */
+function isCronRequest(req: NextRequest): boolean {
+  const secret = process.env.CRON_SECRET
+  return Boolean(secret) && req.headers.get("authorization") === `Bearer ${secret}`
+}
+
+// Cron endpoints that accept CRON_SECRET instead of an admin cookie. The
+// route re-checks the secret itself.
+const CRON_PATHS = new Set(["/api/agents/run"])
 
 // [max requests, window in ms] per IP. In-memory, so it is per server
 // instance — a speed bump against scripted abuse, not a hard guarantee.
@@ -44,7 +60,7 @@ const LIMITS: { path: RegExp; max: number; windowMs: number }[] = [
   { path: /^\/api\/admin\/session$/, max: 8, windowMs: 15 * 60_000 },
   { path: /^\/api\/chat$/, max: 20, windowMs: 60_000 },
   {
-    path: /^\/api\/(contact|newsletter|leads|quote\/[\w-]+|rental-application|rental-payment\/(negotiate-price|create-intent|create-setup|start-subscription|accept-terms|licence)|agreements\/[\w-]+\/sign)$/,
+    path: /^\/api\/(contact|newsletter|leads|quote\/[\w-]+|rental-application|rental-payment\/(negotiate-price|create-intent|create-setup|start-subscription|accept-terms|licence)|agreements\/[\w-]+\/(sign|card))$/,
     max: 6,
     windowMs: 60_000,
   },
@@ -75,7 +91,8 @@ function needsAdmin(req: NextRequest): AdminRole[] | null {
   ) {
     return BOTH
   }
-  const rule = PROTECTED.find((r) => r.path.test(pathname) && r.methods.includes(req.method))
+  if (CRON_PATHS.has(pathname) && isCronRequest(req)) return null
+  const rule =PROTECTED.find((r) => r.path.test(pathname) && r.methods.includes(req.method))
   return rule ? rule.roles : null
 }
 

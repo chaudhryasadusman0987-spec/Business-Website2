@@ -1,6 +1,7 @@
 import { PDFDocument, PDFFont, PDFImage, PDFPage, StandardFonts, rgb } from "pdf-lib"
 import { COMPANY_LEGAL_LINE, COMPANY_ACN } from "@/data/site"
 import type {
+  AccidentClaim,
   RentalAgreement,
   RentalEmailLogEntry,
   RentalEvidence,
@@ -266,6 +267,13 @@ export interface EvidencePackInput {
   payments: PaymentHistoryEntry[]
   emails: RentalEmailLogEntry[]
   signedLeaseAttached: boolean
+  /** Present when the disputed charge is an Insurance Access Fee. */
+  excessClaim?: {
+    claim: AccidentClaim
+    photos: RentalFile[]
+    consent: { text: string; at: string | null; ip: string | null } | null
+    card: string
+  } | null
 }
 
 /**
@@ -284,9 +292,67 @@ export async function buildEvidencePackPdf(
   let budget = imageBudgetBytes
   let omittedPhotos = 0
 
-  header(w, "CHARGEBACK EVIDENCE - WEEKLY VEHICLE RENTAL")
+  const ex = input.excessClaim
+  header(
+    w,
+    ex
+      ? "CHARGEBACK EVIDENCE - INSURANCE ACCESS FEE (ACCIDENT EXCESS)"
+      : "CHARGEBACK EVIDENCE - WEEKLY VEHICLE RENTAL",
+  )
   w.row("Dispute:", `${input.disputeId} - ${input.disputeReason.replace(/_/g, " ")} - ${money(input.disputeAmount)}`)
   w.row("Prepared:", brisbane(new Date().toISOString()))
+
+  if (ex) {
+    const c = ex.claim
+    w.heading("Insurance Access Fee - accident claim")
+    w.text(
+      `The disputed charge is the Insurance Access Fee (insurance excess) for an accident while ${rental.customerName} ` +
+        `was renting ${rental.vehicleName} (${rental.vehicleRego}). Before signing the lease the customer saved this card ` +
+        `and ticked a box authorising this exact fee to be charged to it if they were at fault, or did not provide the ` +
+        `required third-party details. They were emailed a notice with the accident details and amount before the charge.`,
+    )
+    w.text("Customer's authorisation (ticked before signing):", { bold: true, gap: 2 })
+    if (ex.consent) {
+      w.text(`"${ex.consent.text}"`, { size: 9 })
+      w.row("Ticked at:", brisbane(ex.consent.at))
+      w.row("IP address:", ex.consent.ip ?? "-")
+    } else {
+      w.text("No consent record on file.", { size: 9 })
+    }
+    w.row("Card charged:", ex.card)
+    w.row("Amount charged:", c.chargeAmount != null ? money(c.chargeAmount) : "-")
+    w.row("Charged at:", brisbane(c.chargedAt))
+    w.row("Stripe payment:", c.paymentIntentId ?? "-")
+
+    w.text("Accident report", { bold: true, gap: 2 })
+    w.row("Date / time:", brisbane(c.occurredAt))
+    w.row("Location:", c.location || "-")
+    w.row("Description:", c.description || "-")
+    w.row("At fault:", c.atFault === "yes" ? "Yes - customer at fault" : c.atFault === "no" ? "No" : "Not determined")
+    w.row("Third-party details:", c.thirdPartyDetails || "None provided by the customer")
+    w.row("Insurer claim number:", c.insurerClaimNumber || "-")
+    w.row("Reported:", brisbane(c.createdAt))
+
+    w.text("Notice emailed to the customer before charging", { bold: true, gap: 2 })
+    w.row("Sent:", brisbane(c.noticeSentAt))
+    w.row("Subject:", c.noticeSubject ?? "-")
+    w.text(c.noticeText ?? "-", { size: 9 })
+
+    const embedded: { img: PDFImage; caption: string }[] = []
+    for (let i = 0; i < ex.photos.length; i++) {
+      const photo = ex.photos[i]
+      if (photo.sizeBytes > budget) {
+        omittedPhotos++
+        continue
+      }
+      const img = await w.embed(photo)
+      if (!img) continue
+      budget -= photo.sizeBytes
+      embedded.push({ img, caption: `Accident photo ${i + 1} - ${brisbane(photo.createdAt)}` })
+    }
+    if (embedded.length) w.text("Accident photos", { bold: true, gap: 2 })
+    for (let i = 0; i < embedded.length; i += 2) w.imagePair(embedded.slice(i, i + 2))
+  }
 
   w.heading("1. Summary")
   const pickupLine = input.pickup

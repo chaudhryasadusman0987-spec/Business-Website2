@@ -14,7 +14,7 @@ import {
   type ITServiceOverviewEdit,
 } from "@/lib/catalog"
 import type { ProductInput } from "@/lib/products"
-import { parseColours, parseVehicleStatus, type VehicleInput } from "@/lib/vehicles"
+import { parseColours, parseDateOnly, parseVehicleStatus, type VehicleInput } from "@/lib/vehicles"
 import type { ITPackage } from "@/data/it-services"
 import { itServiceItems, itServices } from "@/data/it-services"
 import { roleFromRequest } from "@/lib/admin-auth"
@@ -106,6 +106,8 @@ function coerceVehicle(v: Record<string, unknown>): VehicleInput {
     imageAlt: String(v.imageAlt ?? ""),
     weeklyRate: num(v.weeklyRate),
     bond: num(v.bond),
+    // Blank / 0 is stored as the default (see excessOrDefault in db.ts).
+    insuranceExcess: num(v.insuranceExcess),
     status: parseVehicleStatus(v.status),
     sortOrder: Math.round(num(v.sortOrder)),
     variant: String(v.variant ?? ""),
@@ -119,6 +121,10 @@ function coerceVehicle(v: Record<string, unknown>): VehicleInput {
     colours: Array.isArray(v.colours)
       ? v.colours.map((c) => String(c).trim()).filter(Boolean)
       : parseColours(String(v.colours ?? "")),
+    regoExpiry: parseDateOnly(v.regoExpiry),
+    ctpExpiry: parseDateOnly(v.ctpExpiry),
+    insuranceExpiry: parseDateOnly(v.insuranceExpiry),
+    nextServiceDate: parseDateOnly(v.nextServiceDate),
   }
 }
 

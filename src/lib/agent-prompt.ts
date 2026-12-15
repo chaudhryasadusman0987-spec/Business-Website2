@@ -75,7 +75,7 @@ SERVICES:
 CAR RENTAL DETAILS:
 - Long-term rental only: paid WEEKLY in advance, with a 4 WEEK MINIMUM. There are no daily rates.
 - ${fleetLine}${comingSoonLine}
-- Included on every car: roadside assistance, servicing and maintenance. Insurance excess is $1,300 AUD.
+- Included on every car: roadside assistance, servicing and maintenance. The Insurance Access Fee (insurance excess) is $1,250 AUD, charged to the renter's saved card only if they are at fault in an accident or don't provide the required third-party details, after we notify them.
 - Security bond: refunded at the end of the rental. Amounts are listed above where set.
 - Pick-up / delivery: ${rentalLocations}.
 - To rent a car, customers pick one from the fleet at /services/car-rental and complete the application on that page. They can also call ${SITE_PHONE}.

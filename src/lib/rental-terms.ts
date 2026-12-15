@@ -5,13 +5,16 @@
 // Bump RENTAL_TERMS_VERSION whenever the wording below or /rental-terms
 // changes — each rental records the version its customer agreed to.
 
-export const RENTAL_TERMS_VERSION = "2026-10-29"
+export const RENTAL_TERMS_VERSION = "2026-12-15"
+
+import { EXCESS_CHARGE_TERM, formatExcess } from "@/lib/insurance-excess"
 
 export const RENTAL_KEY_TERMS: string[] = [
   "Minimum rental: 4 weeks, then week-to-week with 1 week's notice",
   "Early return before 4 weeks: 50% of remaining rent up to the 4-week mark still payable",
   "Includes servicing, insurance (subject to excess), roadside assistance, unlimited km, full tank",
   "Fines, tolls and unauthorised driver use are not included",
+  EXCESS_CHARGE_TERM,
   "Drivers must be 21–75 with a valid licence",
   "Vehicle must stay within 100km of Brisbane without written permission",
 ]
@@ -38,6 +41,8 @@ export function fullTermsText(opts: {
   weekday: string
   bondAmount: number
   vehicle: string
+  /** This car's Insurance Access Fee (excess). */
+  insuranceExcess?: number
 }): string {
   return [
     chargeConsentSentence(opts.weeklyRate, opts.weekday),
@@ -47,6 +52,9 @@ export function fullTermsText(opts: {
     opts.bondAmount > 0
       ? `Security bond charged today: $${opts.bondAmount.toFixed(2)} AUD (refundable)`
       : "Security bond: collected in person at pickup",
+    ...(opts.insuranceExcess
+      ? [`Insurance Access Fee (excess) for this vehicle: ${formatExcess(opts.insuranceExcess)} AUD`]
+      : []),
     "Charges appear on bank statements as PAKOZ RENTAL.",
     "",
     "Key rental terms:",

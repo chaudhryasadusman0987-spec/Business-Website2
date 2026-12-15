@@ -155,7 +155,7 @@ export default async function RidesharePage() {
         </p>
         <p>
           What the weekly price includes: servicing and maintenance, comprehensive insurance (subject to the
-          $1,300 excess), roadside assistance for breakdowns that aren&apos;t your fault, and unlimited
+          $1,250 Insurance Access Fee), roadside assistance for breakdowns that aren&apos;t your fault, and unlimited
           kilometres under normal use. What it doesn&apos;t: fuel, tolls, fines, and any driver not named on the
           agreement.
         </p>
@@ -204,7 +204,7 @@ export default async function RidesharePage() {
             "Fuel: the car comes with a full tank and goes back full. Refuelling is charged at $2.50 a litre if it doesn't.",
             "Tolls and fines are yours. Each unpaid toll notice carries a $5 admin fee; each infringement nomination $10.",
             "Stay within 100 km of Brisbane unless we agree otherwise in writing. That covers the Gold Coast.",
-            "Insurance covers Queensland only, and the $1,300 excess applies to at-fault claims.",
+            "Insurance covers Queensland only, and the $1,250 Insurance Access Fee applies to at-fault claims.",
             "Roadside assistance is included for faults that aren't yours. A flat battery, lost keys or a puncture is charged to you.",
           ]}
         />

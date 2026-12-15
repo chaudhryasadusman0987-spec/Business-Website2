@@ -101,7 +101,7 @@ export default async function LongTermPage() {
             <CheckList
               items={[
                 "Servicing and maintenance, booked and paid by us.",
-                "Comprehensive insurance, subject to the $1,300 excess.",
+                "Comprehensive insurance, subject to the $1,250 Insurance Access Fee.",
                 "Roadside assistance for breakdowns that aren't your fault.",
                 "Unlimited kilometres under normal use.",
                 "A full tank of fuel at pickup.",

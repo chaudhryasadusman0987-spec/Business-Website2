@@ -3,11 +3,16 @@ import { NextResponse } from "next/server"
 import { sendEmail } from "@/lib/mailer"
 import { appendLead } from "@/lib/leads-store"
 import {
+  getAccidentClaim,
+  getRentalAgreement,
   getRentalByStripeCustomer,
   insertActiveRental,
   logRentalEmail,
+  markClaimCharged,
   upsertDispute,
 } from "@/lib/db"
+import { EXCESS_PAYMENT_TYPE, formatExcess } from "@/lib/insurance-excess"
+import { failClaim } from "@/lib/insurance-excess-server"
 import {
   SITE_EMAIL,
   SITE_PHONE,
@@ -67,6 +72,23 @@ export async function POST(req: Request) {
   }
 
   const meta = (event.data.object as Stripe.PaymentIntent).metadata || {}
+
+  // Insurance Access Fee charges (off-session or via the fallback payment
+  // link) have their own metadata and must never reach the rent / bond
+  // handling below — that would email the renter a "payment unsuccessful"
+  // with bank details, or record a bogus active rental.
+  if (
+    (event.type === "payment_intent.succeeded" || event.type === "payment_intent.payment_failed") &&
+    meta.type === EXCESS_PAYMENT_TYPE
+  ) {
+    try {
+      await handleExcessPayment(stripe, event.data.object as Stripe.PaymentIntent, event.type)
+    } catch (e) {
+      console.error("Excess webhook error:", e)
+      return NextResponse.json({ error: "Excess payment not recorded" }, { status: 500 })
+    }
+    return NextResponse.json({ received: true })
+  }
 
   if (event.type === "payment_intent.succeeded") {
     const pi = event.data.object as Stripe.PaymentIntent
@@ -367,11 +389,69 @@ async function sendRentalReceipt(stripe: Stripe, charge: Stripe.Charge) {
   }
 }
 
+/** Marks an accident claim charged, or failed (with a payment link), from Stripe. */
+async function handleExcessPayment(
+  stripe: Stripe,
+  pi: Stripe.PaymentIntent,
+  type: "payment_intent.succeeded" | "payment_intent.payment_failed",
+) {
+  const claimId = pi.metadata.claim_id
+  const claim = claimId ? await getAccidentClaim(claimId) : null
+  if (!claim) {
+    console.error("Excess payment for unknown claim:", pi.id, pi.metadata)
+    return
+  }
+  const rental = await getRentalAgreement(claim.rentalId)
+
+  if (type === "payment_intent.succeeded") {
+    const amount = pi.amount_received / 100
+    const updated = await markClaimCharged(claim.id, pi.id, amount)
+    if (!updated) return // already recorded (route or an earlier delivery)
+    try {
+      await sendEmail(
+        SITE_EMAIL,
+        `✅ Insurance Access Fee received — ${formatExcess(amount)} — ${rental?.customerName ?? claim.id}`,
+        `<p>${esc(formatExcess(amount))} received for accident claim ${esc(claim.id)}
+          (${esc(rental ? `${rental.vehicleName} (${rental.vehicleRego})` : claim.rentalId)}).
+          Stripe payment ${esc(pi.id)}.</p>`,
+      )
+    } catch (e) {
+      console.error("Excess received email:", e)
+    }
+    return
+  }
+
+  // A failure the charge route did not already handle (e.g. one that failed
+  // after processing). Only a claim still in charge_approved changes.
+  if (claim.status !== "charge_approved" || !rental) return
+  await failClaim(
+    stripe,
+    claim,
+    rental,
+    pi.amount / 100,
+    pi.last_payment_error?.message || "The card was declined.",
+    pi.id,
+  )
+}
+
 async function recordDispute(stripe: Stripe, dispute: Stripe.Dispute, isCreated: boolean) {
   const chargeId = typeof dispute.charge === "string" ? dispute.charge : dispute.charge.id
-  const charge = await stripe.charges.retrieve(chargeId)
+  const charge = await stripe.charges.retrieve(chargeId, { expand: ["payment_intent"] })
   const customerId = typeof charge.customer === "string" ? charge.customer : charge.customer?.id
-  const rental = customerId ? await getRentalByStripeCustomer(customerId) : null
+  // An Insurance Access Fee charge names its rental and claim in metadata —
+  // a payment-link payment has no Stripe customer to match on.
+  const piMeta =
+    charge.payment_intent && typeof charge.payment_intent !== "string"
+      ? charge.payment_intent.metadata
+      : charge.metadata
+  const isExcess = piMeta?.type === EXCESS_PAYMENT_TYPE
+  const claimId = isExcess ? piMeta.claim_id || null : null
+  const rental =
+    isExcess && piMeta.rental_id
+      ? await getRentalAgreement(piMeta.rental_id)
+      : customerId
+        ? await getRentalByStripeCustomer(customerId)
+        : null
   const customerName = rental?.customerName || charge.billing_details?.name || "Unknown customer"
   const dueBy = dispute.evidence_details?.due_by
     ? new Date(dispute.evidence_details.due_by * 1000).toISOString()
@@ -381,6 +461,7 @@ async function recordDispute(stripe: Stripe, dispute: Stripe.Dispute, isCreated:
   const { created } = await upsertDispute({
     id: dispute.id,
     rentalId: rental?.id ?? null,
+    claimId,
     chargeId,
     customerName,
     amount,
@@ -413,6 +494,7 @@ async function recordDispute(stripe: Stripe, dispute: Stripe.Dispute, isCreated:
               ["Customer", customerName],
               ["Amount", `$${amount.toFixed(2)} ${dispute.currency.toUpperCase()}`],
               ["Reason", dispute.reason.replace(/_/g, " ")],
+              ...(isExcess ? [["Charge", `Insurance Access Fee — accident claim ${claimId ?? ""}`]] : []),
               ["Evidence deadline", deadline],
               ["Vehicle", rental ? `${rental.vehicleName} (${rental.vehicleRego})` : "Not linked to a rental"],
               ["Dispute ID", dispute.id],

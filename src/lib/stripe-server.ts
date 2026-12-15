@@ -3,8 +3,8 @@ import Stripe from "stripe"
 // Server-only. Built per request rather than at module scope: Next.js
 // evaluates route modules during the build's page-data collection, and the
 // Stripe SDK throws immediately if no key is configured yet.
-export function stripeClient(): Stripe {
-  return new Stripe(process.env.STRIPE_SECRET_KEY || "", {
+export function stripeClient(key: string = process.env.STRIPE_SECRET_KEY || ""): Stripe {
+  return new Stripe(key, {
     apiVersion: "2026-07-29.dahlia",
   })
 }

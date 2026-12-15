@@ -32,6 +32,7 @@ import {
   SITE_PHONE,
 } from "@/data/site"
 import { RENTAL_KEY_TERMS } from "@/lib/rental-terms"
+import { DEFAULT_INSURANCE_EXCESS, formatExcessShort } from "@/lib/insurance-excess"
 import { compressImage } from "@/lib/compressImage"
 // The /pure entry: the main "@stripe/stripe-js" entry injects stripe.js as a
 // side effect of being imported, which loaded ~200 KB of Stripe on every page
@@ -889,7 +890,7 @@ export default function VehicleModal({
                       "🔒 Bond",
                       bondLabel ? `${bondLabel}, refunded` : "Refundable at end",
                     ],
-                    ["🛡️ Excess", "$1,300 AUD"],
+                    ["🛡️ Insurance Access Fee",`${formatExcessShort(v.insuranceExcess ?? DEFAULT_INSURANCE_EXCESS)} AUD`],
                     ["🚗 Roadside", "Included"],
                     ["🔧 Service", "Included"],
                   ].map(([k, val]) => (

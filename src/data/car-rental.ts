@@ -125,7 +125,11 @@ export const minRentalAge         = 21
 //  and bonds seed at 0 and are filled in from the dashboard.
 // ============================================================
 
-export const seedVehicles: RentalVehicle[] = [
+// Seeds carry no compliance dates — those are entered in the dashboard.
+export const seedVehicles: Omit<
+  RentalVehicle,
+  "regoExpiry" | "ctpExpiry" | "insuranceExpiry" | "nextServiceDate" | "insuranceExcess"
+>[] = [
   {
     id: "v1", sortOrder: 1,
     name: "2013 Toyota Prius Hatchback",
@@ -468,7 +472,7 @@ export const rentalTerms = {
   paymentCycle: "Weekly in advance",
   minimumRental: "4 weeks minimum",
   securityBond: "Refunded at end of rental",
-  insuranceExcess: "$1,300 AUD",
+  insuranceExcess: "$1,250 AUD",
   roadAssistance: "Included",
   maintenanceService: "Included",
 }

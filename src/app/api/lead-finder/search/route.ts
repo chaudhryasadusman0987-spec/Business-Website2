@@ -35,6 +35,7 @@ export async function POST(req: Request) {
   const location = `${city}, ${country.name}`;
   const minReviews = Math.max(0, Number(body.minReviews ?? 15));
   const includeWeakSites = body.includeWeakSites !== false;
+  const mobileOnly = body.mobileOnly !== false;
   const limit = Math.min(20, Math.max(1, Number(body.limit ?? 20)));
   const query = `${businessType} in ${location}`;
 
@@ -43,11 +44,14 @@ export async function POST(req: Request) {
     const raw = await searchPlaces(query, 60, country.code);
     const blocked = await blockedPlaceIds().catch(() => new Set<string>());
 
-    // 2. Basic filters: open, has phone, enough reviews, not a chain, not already contacted
+    // 2. Basic filters: open, has phone, enough reviews, not a chain, not already contacted,
+    //    and (by default) a mobile number. Filtering here, before ranking and the
+    //    20-lead cut, means the 20 are filled from whatever Google results remain.
     let leads: Lead[] = raw
       .filter((p) => !p.businessStatus || p.businessStatus === 'OPERATIONAL')
       .map(toLead)
-      .filter((l) => l.phone && l.reviewCount >= minReviews && !isChain(l.name) && !blocked.has(l.placeId));
+      .filter((l) => l.phone && l.reviewCount >= minReviews && !isChain(l.name) && !blocked.has(l.placeId))
+      .filter((l) => !mobileOnly || l.whatsappNumber);
 
     // 3. Website check (only real websites need fetching)
     const audits = await mapLimit(leads, 6, (l) => auditWebsite(l.website));

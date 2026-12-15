@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server"
-import { getRentalAgreement, recordTermsAcceptance } from "@/lib/db"
+import { getRentalAgreement, getVehicle, recordTermsAcceptance } from "@/lib/db"
 import { requestIp } from "@/lib/stripe-server"
 import { RENTAL_TERMS_VERSION, billingWeekday, fullTermsText } from "@/lib/rental-terms"
 
@@ -37,6 +37,7 @@ export async function POST(req: Request) {
       weekday: billingWeekday(),
       bondAmount: rental.bondAmount,
       vehicle: `${rental.vehicleName} (${rental.vehicleRego})`,
+      insuranceExcess: (await getVehicle(rental.vehicleId).catch(() => null))?.insuranceExcess,
     })
     const saved = await recordTermsAcceptance(rental.id, {
       version: RENTAL_TERMS_VERSION,

@@ -11,9 +11,11 @@ import {
   ShieldAlert,
   Star,
   Trash2,
+  Siren,
 } from "lucide-react"
 import { vehicleLabel } from "@/lib/vehicles"
 import RentalChecklist from "@/components/dashboard/RentalChecklist"
+import AccidentClaimsPanel from "@/components/dashboard/AccidentClaimsPanel"
 
 interface Agreement {
   id: string
@@ -42,7 +44,7 @@ interface TrustedRenter {
   note: string
 }
 
-type PanelMode = "details" | "pickup" | "return"
+type PanelMode = "details" | "pickup" | "return" | "accident"
 
 // Dashboard "Active Rentals" tab — rentals in the rental_agreements table.
 // Flags chargeback risks (cardholder ≠ licence name, 3D Secure outcome),
@@ -225,6 +227,12 @@ export default function ActiveRentalsDbTab() {
                           <button onClick={() => toggle(r.id, "return")} className={btn}>
                             <Undo2 size={12} /> Return
                           </button>
+                          <button
+                            onClick={() => toggle(r.id, "accident")}
+                            className={`${btn} !text-[#c62828] hover:!border-[#c62828]`}
+                          >
+                            <Siren size={12} /> Report accident
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -233,6 +241,8 @@ export default function ActiveRentalsDbTab() {
                         <td colSpan={7} className="px-5 py-4">
                           {panel.mode === "details" ? (
                             <RentalDetails id={r.id} />
+                          ) : panel.mode === "accident" ? (
+                            <AccidentClaimsPanel rentalId={r.id} onClose={() => setPanel(null)} />
                           ) : (
                             <RentalChecklist
                               key={`${r.id}-${panel.mode}`}

@@ -10,6 +10,7 @@ import {
   SITE_DOMAIN,
   SITE_EMAIL,
 } from "@/data/site"
+import { EXCESS_CHARGE_TERM, excessConsentSentence } from "@/lib/insurance-excess"
 
 // Generates the Pak Oz Rentals vehicle lease agreement PDF — used both for a
 // blank agreement (no signature yet) and the finalised, signed copy attached
@@ -38,6 +39,12 @@ export interface AgreementData {
   startTime: string
   signatureImageBytes?: Uint8Array
   signedAt?: string
+  /** The Insurance Access Fee consent ticked before signing (signed copies only). */
+  excessConsentText?: string | null
+  excessConsentAt?: string | null
+  excessConsentIp?: string | null
+  cardBrand?: string | null
+  cardLast4?: string | null
 }
 
 export async function generateLeaseAgreementPdf(
@@ -267,7 +274,8 @@ export async function generateLeaseAgreementPdf(
       "NOT AT FAULT, you must provide sufficient third-party information " +
       "(name, licence, registration, photos/video, and an admission of " +
       "fault). If this is not provided or insufficient, the Rentee remains " +
-      "responsible for the Insurance Access Fee regardless of fault.",
+      "responsible for the Insurance Access Fee regardless of fault. " +
+      EXCESS_CHARGE_TERM,
     { size: 8, gapAfter: 10 },
   )
 
@@ -321,6 +329,24 @@ export async function generateLeaseAgreementPdf(
       "this Vehicle Lease Agreement.",
     { size: 9, font: bold, gapAfter: 20 },
   )
+
+  // ── INSURANCE ACCESS FEE AUTHORISATION ──
+  heading("Insurance Access Fee — Card Authorisation")
+  drawText(
+    data.excessConsentText ? `[X] ${data.excessConsentText}` : `[  ] ${excessConsentSentence(data.insuranceAccessFee)}`,
+    { size: 9, gapAfter: 4 },
+  )
+  if (data.excessConsentText) {
+    const at = data.excessConsentAt
+      ? new Date(data.excessConsentAt).toLocaleString("en-AU", { timeZone: "Australia/Brisbane" }) + " (Brisbane)"
+      : "-"
+    drawText(
+      `Ticked electronically by the Rentee on ${at} from IP address ${data.excessConsentIp || "-"}. ` +
+        `Card on file: ${[data.cardBrand, data.cardLast4 && `ending ${data.cardLast4}`].filter(Boolean).join(" ") || "-"}. ` +
+        "Any charge is made only after the Owner has notified the Rentee by email.",
+      { size: 8, color: [0.3, 0.3, 0.3], gapAfter: 10 },
+    )
+  }
 
   // ── SIGNATURES ──
   newPageIfNeeded(120)

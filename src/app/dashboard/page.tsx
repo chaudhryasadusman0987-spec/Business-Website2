@@ -54,7 +54,9 @@ import {
   Package2,
   Tag,
   Undo2,
+  Bot,
 } from "lucide-react"
+import { useRouter } from "next/navigation"
 
 /* ───────────────────────── Types ───────────────────────── */
 
@@ -242,6 +244,7 @@ export default function DashboardPage() {
 
   // navigation
   const [tab, setTab] = useState("overview")
+  const router = useRouter()
   const [itTab, setItTab] = useState("web-development")
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
@@ -499,7 +502,14 @@ export default function DashboardPage() {
     { id: "discounts", label: "Discounts", Icon: Percent },
     { id: "leads", label: "Leads", Icon: Users },
     { id: "enquiries", label: "Enquiries", Icon: MessageSquare },
+    // Its own page (/dashboard/agents) rather than a tab.
+    { id: "agents", label: "Agents", Icon: Bot, href: "/dashboard/agents" },
   ]
+
+  const openNav = (item: (typeof navItems)[number]) => {
+    if (item.href) router.push(item.href)
+    else setTab(item.id)
+  }
 
   const activeService =
     itServiceItems.find((s) => s.id === itTab) ?? itServiceItems[0]
@@ -550,7 +560,7 @@ export default function DashboardPage() {
               <button
                 key={item.id}
                 onClick={() => {
-                  setTab(item.id)
+                  openNav(item)
                   setMobileMenuOpen(false)
                 }}
                 className={`w-full flex items-center gap-3 px-6 py-3.5 text-[14px] font-medium transition-colors ${
@@ -588,7 +598,7 @@ export default function DashboardPage() {
             return (
               <button
                 key={item.id}
-                onClick={() => setTab(item.id)}
+                onClick={() => openNav(item)}
                 className={`w-full flex items-center gap-3 px-6 py-3 cursor-pointer transition-colors duration-200 font-medium text-[14px] ${
                   active
                     ? "bg-[#7f85f7]/20 text-[#7f85f7] border-r-2 border-[#7f85f7]"

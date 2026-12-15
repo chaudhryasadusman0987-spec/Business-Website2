@@ -31,6 +31,11 @@ export interface RentalVehicle {
   weeklyRate: number
   /** Security bond in AUD, refunded at the end. 0 hides the row. */
   bond: number
+  /**
+   * Insurance Access Fee (excess) in AUD for this car — what the renter pays
+   * if at fault in an accident. Charged only after an admin approves a claim.
+   */
+  insuranceExcess: number
   /** Whether the car is listed, and whether it can be booked — see VehicleStatus. */
   status: VehicleStatus
   /** Manual display order, lowest first. Ties break on createdAt. */
@@ -46,7 +51,30 @@ export interface RentalVehicle {
   seats: number
   /** Colours this car can be supplied in. Drawn as swatches — see colourHex. */
   colours: string[]
+  /**
+   * Compliance dates, "YYYY-MM-DD" or "" when not entered yet. Internal only —
+   * toPublicVehicle blanks them. The weekly Fleet agent reports anything
+   * expiring within 30 days and lists cars with dates missing.
+   */
+  regoExpiry: string
+  ctpExpiry: string
+  insuranceExpiry: string
+  nextServiceDate: string
   createdAt?: string
+}
+
+/** The four compliance date fields, for forms and reports. */
+export const COMPLIANCE_DATES = [
+  { key: "regoExpiry", label: "Rego expiry" },
+  { key: "ctpExpiry", label: "CTP expiry" },
+  { key: "insuranceExpiry", label: "Insurance expiry" },
+  { key: "nextServiceDate", label: "Next service" },
+] as const
+
+/** "2027-03-01" stays; anything else (blank, junk) becomes "". */
+export function parseDateOnly(x: unknown): string {
+  const s = String(x ?? "").trim().slice(0, 10)
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) ? s : ""
 }
 
 /**
@@ -85,6 +113,11 @@ export function toPublicVehicle(v: RentalVehicle): RentalVehicle {
     ...v,
     weeklyRate: isBookable(v) ? v.weeklyRate : 0,
     bond: isBookable(v) ? v.bond : 0,
+    // Compliance dates are for the owner, not the public.
+    regoExpiry: "",
+    ctpExpiry: "",
+    insuranceExpiry: "",
+    nextServiceDate: "",
   }
 }
 
@@ -159,6 +192,7 @@ export function blankVehicleInput(): VehicleInput {
     imageAlt: "",
     weeklyRate: 0,
     bond: 0,
+    insuranceExcess: 1250,
     status: "available",
     sortOrder: 0,
     variant: "",
@@ -167,6 +201,10 @@ export function blankVehicleInput(): VehicleInput {
     transmission: "",
     seats: 5,
     colours: [],
+    regoExpiry: "",
+    ctpExpiry: "",
+    insuranceExpiry: "",
+    nextServiceDate: "",
   }
 }
 

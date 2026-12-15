@@ -13,6 +13,7 @@ import {
 } from "lucide-react"
 import {
   blankVehicleInput,
+  COMPLIANCE_DATES,
   formatColours,
   parseColours,
   FUEL_TYPES,
@@ -64,6 +65,7 @@ function toInput(v: RentalVehicle): VehicleInput {
     imageAlt: v.imageAlt,
     weeklyRate: v.weeklyRate,
     bond: v.bond,
+    insuranceExcess: v.insuranceExcess,
     status: v.status,
     sortOrder: v.sortOrder,
     variant: v.variant,
@@ -72,6 +74,10 @@ function toInput(v: RentalVehicle): VehicleInput {
     transmission: v.transmission,
     seats: v.seats,
     colours: v.colours,
+    regoExpiry: v.regoExpiry,
+    ctpExpiry: v.ctpExpiry,
+    insuranceExpiry: v.insuranceExpiry,
+    nextServiceDate: v.nextServiceDate,
   }
 }
 
@@ -428,6 +434,13 @@ function VehicleFields({
         <Labeled label="Bond ($)">
           <Num value={v.bond} onChange={(bond) => onChange({ bond })} w="w-[110px]" />
         </Labeled>
+        <Labeled label="Insurance Access Fee ($)">
+          <Num
+            value={v.insuranceExcess}
+            onChange={(insuranceExcess) => onChange({ insuranceExcess })}
+            w="w-[110px]"
+          />
+        </Labeled>
         <Labeled label="Order">
           <Num
             value={v.sortOrder}
@@ -519,6 +532,29 @@ function VehicleFields({
               onChange={(colours) => onChange({ colours })}
             />
           </Labeled>
+        </div>
+      </div>
+
+      {/* compliance — internal only, read by the weekly Fleet agent */}
+      <div className="border-t border-[#f0f0f8] pt-5">
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-[#1a1a2e] mb-1">
+          Compliance dates
+        </p>
+        <p className="text-[11px] text-[#9496a8] mb-4">
+          Not shown on the website. The weekly report flags anything expiring
+          within 30 days, and cars with dates missing.
+        </p>
+        <div className="flex flex-wrap gap-5 items-start">
+          {COMPLIANCE_DATES.map(({ key, label }) => (
+            <Labeled key={key} label={label}>
+              <input
+                type="date"
+                value={v[key]}
+                onChange={(e) => onChange({ [key]: e.target.value } as Partial<VehicleInput>)}
+                className="w-[160px] border border-[#e8e8f0] rounded-[8px] px-2.5 h-[38px] text-[13px] text-[#1a1a2e] bg-white focus:border-[#7f85f7] outline-none"
+              />
+            </Labeled>
+          ))}
         </div>
       </div>
     </div>

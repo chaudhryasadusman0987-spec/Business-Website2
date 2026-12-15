@@ -41,6 +41,7 @@ export default function LeadsPage() {
   const cities = countryByCode(country)?.cities ?? [];
   const [minReviews, setMinReviews] = useState(15);
   const [includeWeak, setIncludeWeak] = useState(true);
+  const [mobileOnly, setMobileOnly] = useState(true);
   const [searching, setSearching] = useState(false);
   const [result, setResult] = useState<SearchResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -131,7 +132,7 @@ export default function LeadsPage() {
     try {
       const data: SearchResponse = await api('/api/lead-finder/search', {
         method: 'POST',
-        body: JSON.stringify({ businessType, country, city, minReviews, includeWeakSites: includeWeak, limit: 20 }),
+        body: JSON.stringify({ businessType, country, city, minReviews, includeWeakSites: includeWeak, mobileOnly, limit: 20 }),
       });
       setResult(data);
     } catch (e) {
@@ -282,6 +283,10 @@ export default function LeadsPage() {
                 <input type="checkbox" checked={includeWeak} onChange={(e) => setIncludeWeak(e.target.checked)} className="w-5 h-5" />
                 Include businesses with a weak website
               </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={mobileOnly} onChange={(e) => setMobileOnly(e.target.checked)} className="w-5 h-5" />
+                Mobile numbers only (WhatsApp)
+              </label>
               <button disabled={searching}
                 className="sm:col-span-2 bg-[#7f85f7] disabled:opacity-60 text-white font-semibold rounded-lg py-3">
                 {searching ? 'Searching… (about 20–40 seconds)' : 'Find up to 20 leads'}
@@ -399,6 +404,9 @@ function LeadCard({
           </p>
         </div>
         <div className="flex flex-wrap gap-2 items-center">
+          {lead.whatsappNumber && (
+            <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-[#dcf8e6] text-[#128c4a]">WhatsApp</span>
+          )}
           <span className={`text-xs font-semibold px-2.5 py-1 rounded-full ${badge.cls}`}>{badge.label}</span>
           <span className={`text-xs font-bold px-2.5 py-1 rounded-full ${scoreCls}`}>
             Need {score ?? '–'}/10

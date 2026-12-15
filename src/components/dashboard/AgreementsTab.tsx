@@ -12,6 +12,7 @@ interface Vehicle {
   model: string
   year: number
   weeklyRate: number
+  insuranceExcess?: number
 }
 
 interface Agreement {
@@ -102,6 +103,8 @@ export default function AgreementsTab() {
       model: v?.model || "",
       year: v ? String(v.year) : "",
       weeklyRent: v?.weeklyRate ? String(v.weeklyRate) : f.weeklyRent,
+      // The car's excess is what the renter authorises at signing.
+      insuranceAccessFee: v?.insuranceExcess ? String(v.insuranceExcess) : f.insuranceAccessFee,
     }))
   }
 

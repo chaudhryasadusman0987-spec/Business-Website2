@@ -13,6 +13,7 @@ import {
   SITE_FULL,
 } from "@/data/site"
 import { withSocial } from "@/lib/seo"
+import { EXCESS_CHARGE_TERM } from "@/lib/insurance-excess"
 
 const spoke = getSpoke("rental-terms")
 const DOMAIN = SITE_DOMAIN.replace(/^https?:\/\//, "")
@@ -26,13 +27,15 @@ export const metadata = withSocial({
 
 function Section({
   title,
+  id,
   children,
 }: {
   title: string
+  id?: string
   children: React.ReactNode
 }) {
   return (
-    <section className="mb-8">
+    <section id={id} className="mb-8 scroll-mt-24">
       <h2 className="font-bold text-[18px] text-[#1a1a2e] mb-3">{title}</h2>
       <div className="text-[14px] text-muted leading-relaxed space-y-3">
         {children}
@@ -195,7 +198,10 @@ export default function RentalTermsPage() {
           </p>
         </Section>
 
-        <Section title="Excess Liability — Fault and Non-Fault Accidents">
+        <Section
+          id="insurance-access-fee"
+          title="Excess Liability — Fault and Non-Fault Accidents"
+        >
           <p>
             If you are AT FAULT, you are responsible for the full Insurance
             Access Fee plus any loss of rental income during repair. If you
@@ -204,6 +210,14 @@ export default function RentalTermsPage() {
             admission of fault). If this is not provided or insufficient,
             the Rentee remains responsible for the Insurance Access Fee
             regardless of fault.
+          </p>
+          <p className="font-semibold text-[#1a1a2e]">{EXCESS_CHARGE_TERM}</p>
+          <p>
+            The Insurance Access Fee is set per vehicle and shown on each
+            car&apos;s listing and in your signed agreement. Before signing,
+            you save a card on file and authorise this fee to be charged to
+            it in those circumstances. We email you the accident details, the
+            amount and the reason before any charge is made.
           </p>
         </Section>
 
