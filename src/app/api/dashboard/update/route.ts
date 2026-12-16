@@ -106,6 +106,7 @@ function coerceVehicle(v: Record<string, unknown>): VehicleInput {
     imageAlt: String(v.imageAlt ?? ""),
     weeklyRate: num(v.weeklyRate),
     bond: num(v.bond),
+    bondAmount: v.bondAmount === "" || v.bondAmount == null ? null : num(v.bondAmount),
     // Blank / 0 is stored as the default (see excessOrDefault in db.ts).
     insuranceExcess: num(v.insuranceExcess),
     status: parseVehicleStatus(v.status),

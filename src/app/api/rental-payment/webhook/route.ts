@@ -23,6 +23,15 @@ import {
   BANK_PAYID,
 } from "@/data/site"
 import { escapeHtml as esc } from "@/lib/html"
+import {
+  RENTAL_INITIAL_PAYMENT,
+  failRentalPayment,
+  finishRentalPayment,
+  notifyDeclined,
+} from "@/lib/rental-checkout"
+import { handleInvoiceFailed, handleInvoicePaid } from "@/lib/rental-billing"
+import { evaluateIdentity } from "@/lib/rental-identity"
+import { verificationEnabled } from "@/lib/rental-flags"
 
 export const runtime = "nodejs"
 
@@ -50,6 +59,34 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Invalid signature" }, { status: 400 })
   }
 
+  // Booking Step 2: licence + selfie check finished (or needs another go).
+  if (event.type.startsWith("identity.verification_session.") && verificationEnabled()) {
+    const session = event.data.object as Stripe.Identity.VerificationSession
+    try {
+      const rental = session.metadata?.rentalId ? await getRentalAgreement(session.metadata.rentalId) : null
+      if (rental && rental.identitySessionId === session.id && rental.status === "pending_payment") {
+        await evaluateIdentity(stripe, rental)
+      }
+    } catch (e) {
+      console.error("Identity webhook error:", e)
+      return NextResponse.json({ error: "Identity result not recorded" }, { status: 500 })
+    }
+    return NextResponse.json({ received: true })
+  }
+
+  // Weekly rent (and bond instalment) charges from the rental subscription.
+  if (event.type === "invoice.paid" || event.type === "invoice.payment_failed") {
+    try {
+      if (event.type === "invoice.paid") await handleInvoicePaid(stripe, event.data.object)
+      else await handleInvoiceFailed(stripe, event.data.object)
+    } catch (e) {
+      // 500 so Stripe retries — both handlers are idempotent.
+      console.error(`${event.type} webhook error:`, e)
+      return NextResponse.json({ error: "Invoice not recorded" }, { status: 500 })
+    }
+    return NextResponse.json({ received: true })
+  }
+
   if (event.type === "charge.succeeded") {
     await sendRentalReceipt(stripe, event.data.object)
     return NextResponse.json({ received: true })
@@ -72,6 +109,29 @@ export async function POST(req: Request) {
   }
 
   const meta = (event.data.object as Stripe.PaymentIntent).metadata || {}
+
+  // The card / BECS checkout's "first week + bond" payment. Activation and
+  // receipts live in finishRentalPayment (shared with the browser's call, and
+  // idempotent). It must never fall through to the legacy handling below,
+  // which would put it in the bank-transfer active_rentals table.
+  if (meta.paymentType === RENTAL_INITIAL_PAYMENT) {
+    const pi = event.data.object as Stripe.PaymentIntent
+    try {
+      if (event.type === "payment_intent.succeeded" || event.type === "payment_intent.processing") {
+        const r = await finishRentalPayment(stripe, pi.id)
+        if (r.state === "invalid") console.error("Rental payment webhook:", pi.id, r.error)
+      } else if (event.type === "payment_intent.payment_failed") {
+        // Every decline is emailed to us. The renter sees card declines on
+        // screen; a BECS debit that bounced later also fails the booking.
+        await notifyDeclined(pi)
+        await failRentalPayment(pi)
+      }
+    } catch (e) {
+      console.error("Rental payment webhook error:", e)
+      return NextResponse.json({ error: "Rental payment not recorded" }, { status: 500 })
+    }
+    return NextResponse.json({ received: true })
+  }
 
   // Insurance Access Fee charges (off-session or via the fallback payment
   // link) have their own metadata and must never reach the rent / bond
@@ -288,7 +348,9 @@ export async function POST(req: Request) {
     }
   }
 
-  if (event.type === "payment_intent.payment_failed") {
+  // Weekly subscription charges have no metadata; their failures are
+  // handled by invoice.payment_failed above.
+  if (event.type === "payment_intent.payment_failed" && meta.customerEmail) {
     const pi = event.data.object as Stripe.PaymentIntent
     const reason = pi.last_payment_error?.message || "Payment declined"
 

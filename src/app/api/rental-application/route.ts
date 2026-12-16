@@ -1,7 +1,12 @@
 import { NextResponse } from "next/server"
 import { sendEmail, type EmailAttachment } from "@/lib/mailer"
 import { appendLead } from "@/lib/leads-store"
-import { getVehicle, insertRentalAgreement } from "@/lib/db"
+import {
+  activateBankTransferApplication,
+  getValidBookingLink,
+  getVehicle,
+  insertRentalAgreement,
+} from "@/lib/db"
 import { isBookable, paymentReference } from "@/lib/vehicles"
 import {
   MAX_UPLOAD_BYTES,
@@ -129,8 +134,11 @@ export async function POST(req: Request) {
     let bondLabel = ""
     try {
       const vehicle = get("vehicleId") ? await getVehicle(get("vehicleId")) : null
+      // An admin booking link locks the price and books the car whatever its status.
+      const link = get("bookingToken") ? await getValidBookingLink(get("bookingToken")) : null
+      const linkOk = !!link && !!vehicle && link.vehicleId === vehicle.id
       if (vehicle) {
-        if (!isBookable(vehicle)) {
+        if (!linkOk && !isBookable(vehicle)) {
           return NextResponse.json(
             { error: "This car can't be booked yet — register your interest on the contact page." },
             { status: 400 },
@@ -138,8 +146,9 @@ export async function POST(req: Request) {
         }
         vehicleRego = vehicle.rego
         paymentRef = paymentReference(vehicle)
-        if (vehicle.weeklyRate > 0) {
-          weeklyLabel = `$${vehicle.weeklyRate.toLocaleString("en-AU")} per week`
+        const weeklyRate = linkOk ? link!.weeklyRate : vehicle.weeklyRate
+        if (weeklyRate > 0) {
+          weeklyLabel = `${weeklyRate.toLocaleString("en-AU")} per week` + (linkOk ? " (booking link)" : "")
         }
         if (vehicle.bond > 0) {
           bondLabel = `$${vehicle.bond.toLocaleString("en-AU")}`
@@ -391,7 +400,15 @@ export async function POST(req: Request) {
     // booking never appears in the dashboard's "Active Rentals" tab.
     try {
       const vehicleId = get("vehicleId")
-      if (vehicleId) {
+      // An identity-verified, signed application (Steps 1–4) becomes the
+      // rental itself, keeping its verification and signature records.
+      const applicationId = get("applicationId")
+      const activated = applicationId
+        ? await activateBankTransferApplication(applicationId, {
+            bondAmount: bondPaidOnline ? Number(get("bondAmount")) || 0 : 0,
+          })
+        : false
+      if (vehicleId && !activated) {
         await insertRentalAgreement({
           id: `bank-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
           vehicleId,

@@ -24,6 +24,8 @@ const PROTECTED: { path: RegExp; methods: string[]; roles: AdminRole[] }[] = [
   { path: /^\/api\/agreements\/create$/, methods: ["POST"], roles: BOTH },
   { path: /^\/api\/rental-payment\/agreements$/, methods: ["GET"], roles: BOTH },
   { path: /^\/api\/rental-payment\/return-vehicle$/, methods: ["POST"], roles: BOTH },
+  { path: /^\/api\/rental-payment\/billing$/, methods: ["GET", "POST"], roles: BOTH },
+  { path: /^\/api\/rental-admin\/booking-links$/, methods: ["GET", "POST", "DELETE"], roles: BOTH },
   { path: /^\/api\/rental-payment\/negotiate-price$/, methods: ["PATCH"], roles: BOTH },
   // Chargeback protection — rental detail, trusted renters, checklists,
   // stored licence/evidence files and disputes.

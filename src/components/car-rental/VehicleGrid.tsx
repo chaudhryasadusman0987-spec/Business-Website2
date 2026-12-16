@@ -57,6 +57,7 @@ export default function VehicleGrid({
   intro = "Every car below is on the yard right now. Open one for the photos and the specs, or go straight to the application.",
   initialVehicles,
   priorityImages = 0,
+  verification = false,
 }: {
   title?: string
   intro?: string
@@ -68,6 +69,8 @@ export default function VehicleGrid({
   initialVehicles?: RentalVehicle[] | null
   /** How many leading card photos to load eagerly (above the fold). */
   priorityImages?: number
+  /** RENTAL_VERIFICATION_ENABLED, read by the (server) page. */
+  verification?: boolean
 }) {
   const [vehicles, setVehicles] = useState<RentalVehicle[]>(initialVehicles ?? [])
   const [loading, setLoading] = useState(!initialVehicles)
@@ -323,6 +326,7 @@ export default function VehicleGrid({
           vehicle={open.vehicle}
           initialView={open.view === "offer" ? "details" : open.view}
           openToOffer={open.view === "offer"}
+          verification={verification}
           onClose={() => setOpen(null)}
         />
       )}

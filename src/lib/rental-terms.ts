@@ -51,7 +51,7 @@ export function fullTermsText(opts: {
     `Weekly rent: $${opts.weeklyRate.toFixed(2)} AUD, charged automatically every ${opts.weekday} from today`,
     opts.bondAmount > 0
       ? `Security bond charged today: $${opts.bondAmount.toFixed(2)} AUD (refundable)`
-      : "Security bond: collected in person at pickup",
+      : "Security bond: none paid online",
     ...(opts.insuranceExcess
       ? [`Insurance Access Fee (excess) for this vehicle: ${formatExcess(opts.insuranceExcess)} AUD`]
       : []),

@@ -12,8 +12,11 @@ import {
   Star,
   Trash2,
   Siren,
+  CreditCard,
 } from "lucide-react"
 import { vehicleLabel } from "@/lib/vehicles"
+import { bondOptionLabel } from "@/lib/rental-bond"
+import RentalBillingPanel, { daysSince } from "@/components/dashboard/RentalBillingPanel"
 import RentalChecklist from "@/components/dashboard/RentalChecklist"
 import AccidentClaimsPanel from "@/components/dashboard/AccidentClaimsPanel"
 
@@ -36,6 +39,13 @@ interface Agreement {
   threeDsResult: string | null
   cardholderName: string | null
   nameCheck: string | null
+  bondOption: string | null
+  recommendedBond: number | null
+  bondTarget: number | null
+  bondPaid: number
+  billingState: string | null
+  overdueSince: string | null
+  stripeSubscriptionId: string | null
   trusted: boolean
 }
 
@@ -44,7 +54,7 @@ interface TrustedRenter {
   note: string
 }
 
-type PanelMode = "details" | "pickup" | "return" | "accident"
+type PanelMode = "details" | "pickup" | "return" | "accident" | "billing"
 
 // Dashboard "Active Rentals" tab — rentals in the rental_agreements table.
 // Flags chargeback risks (cardholder ≠ licence name, 3D Secure outcome),
@@ -58,11 +68,27 @@ export default function ActiveRentalsDbTab() {
   const [error, setError] = useState<string | null>(null)
   const [panel, setPanel] = useState<{ id: string; mode: PanelMode } | null>(null)
   const [result, setResult] = useState<string[]>([])
+  // ?rental=<id> from a booking email: highlight and open that booking.
+  const [focusId, setFocusId] = useState<string | null>(null)
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("rental")
+    if (id) {
+      setFocusId(id)
+      setPanel({ id, mode: "details" })
+    }
+  }, [])
+  useEffect(() => {
+    if (focusId && !loading) {
+      document.getElementById(`rental-${focusId}`)?.scrollIntoView({ block: "center" })
+    }
+  }, [focusId, loading])
 
   const load = useCallback(() => {
     setLoading(true)
     setError(null)
-    fetch("/api/rental-payment/agreements?status=active", { cache: "no-store" })
+    fetch("/api/rental-payment/agreements?status=active,payment_processing,payment_failed", {
+      cache: "no-store",
+    })
       .then((r) => r.json())
       .then((data) => setRows(Array.isArray(data.agreements) ? data.agreements : []))
       .catch(() => setError("Could not load active rentals."))
@@ -155,11 +181,41 @@ export default function ActiveRentalsDbTab() {
               {!loading &&
                 rows.map((r) => (
                   <Fragment key={r.id}>
-                    <tr className="border-b border-[#f0f0f8] last:border-0 align-top">
+                    <tr
+                      id={`rental-${r.id}`}
+                      className={`border-b border-[#f0f0f8] last:border-0 align-top ${
+                        focusId === r.id ? "bg-[#f3f3ff]" : ""
+                      }`}
+                    >
                       <td className="px-5 py-4">
                         <div className="font-semibold text-[14px] text-[#1a1a2e]">
                           {vehicleLabel(r.vehicleName, r.vehicleRego)}
                         </div>
+                        {r.status === "payment_processing" && (
+                          <div className="mt-1 inline-block bg-[#fff8e1] border border-[#f0c040] text-[#7d5a00] rounded-[6px] px-2 py-0.5 text-[11px] font-semibold">
+                            Direct debit processing – don&apos;t hand over yet
+                          </div>
+                        )}
+                        {r.overdueSince && (
+                          <div className="mt-1 inline-block bg-red-50 border border-red-200 text-red-700 rounded-[6px] px-2 py-0.5 text-[11px] font-semibold">
+                            Overdue – {daysSince(r.overdueSince)} day(s)
+                          </div>
+                        )}
+                        {r.billingState === "paused" && (
+                          <div className="mt-1 inline-block bg-[#eef] border border-[#ccd] text-[#446] rounded-[6px] px-2 py-0.5 text-[11px] font-semibold">
+                            Billing paused
+                          </div>
+                        )}
+                        {r.billingState === "cancelled" && (
+                          <div className="mt-1 inline-block bg-[#f3f3f3] border border-[#ddd] text-[#666] rounded-[6px] px-2 py-0.5 text-[11px] font-semibold">
+                            Billing cancelled
+                          </div>
+                        )}
+                        {r.status === "payment_failed" && (
+                          <div className="mt-1 inline-block bg-red-50 border border-red-200 text-red-700 rounded-[6px] px-2 py-0.5 text-[11px] font-semibold">
+                            Payment failed – not rented
+                          </div>
+                        )}
                       </td>
                       <td className="px-5 py-4 text-[13px] text-[#444]">
                         <div className="flex items-center gap-1">
@@ -190,9 +246,24 @@ export default function ActiveRentalsDbTab() {
                         ${r.agreedWeeklyRate}/wk
                       </td>
                       <td className="px-5 py-4 text-[13px] text-[#666]">
-                        {r.bondAmount > 0
-                          ? `$${r.bondAmount}${r.bondWeeks > 0 ? ` (${r.bondWeeks}wk)` : ""}`
-                          : "In person"}
+                        {r.bondOption
+                          ? bondOptionLabel(r.bondOption, r.bondAmount)
+                          : r.bondAmount > 0
+                            ? `${r.bondAmount}${r.bondWeeks > 0 ? ` (${r.bondWeeks}wk)` : ""}`
+                            : "In person"}
+                        {r.bondTarget != null && r.bondTarget > 0 && r.billingState && (
+                          <div className="text-[11px] text-[#9496a8]">
+                            Paid ${r.bondPaid} of ${r.bondTarget}
+                          </div>
+                        )}
+                        {r.recommendedBond != null && r.bondAmount < r.recommendedBond && (
+                          <div
+                            className="mt-1 inline-block bg-[#fff8e1] border border-[#f0c040] text-[#7d5a00] rounded-[6px] px-2 py-0.5 text-[11px] font-semibold"
+                            title={`Recommended bond: ${r.recommendedBond}`}
+                          >
+                            Below recommended (${r.recommendedBond})
+                          </div>
+                        )}
                       </td>
                       <td className="px-5 py-4 text-[13px] text-[#666]">
                         {r.paymentMethod === "au_becs_debit"
@@ -221,6 +292,13 @@ export default function ActiveRentalsDbTab() {
                           <button onClick={() => toggle(r.id, "details")} className={btn}>
                             <FileSearch size={12} /> Evidence
                           </button>
+                          {r.status === "active" && (
+                            <>
+                          {r.stripeSubscriptionId && (
+                            <button onClick={() => toggle(r.id, "billing")} className={btn}>
+                              <CreditCard size={12} /> Billing
+                            </button>
+                          )}
                           <button onClick={() => toggle(r.id, "pickup")} className={btn}>
                             <KeyRound size={12} /> Pickup
                           </button>
@@ -233,6 +311,8 @@ export default function ActiveRentalsDbTab() {
                           >
                             <Siren size={12} /> Report accident
                           </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -241,6 +321,8 @@ export default function ActiveRentalsDbTab() {
                         <td colSpan={7} className="px-5 py-4">
                           {panel.mode === "details" ? (
                             <RentalDetails id={r.id} />
+                          ) : panel.mode === "billing" ? (
+                            <RentalBillingPanel rentalId={r.id} />
                           ) : panel.mode === "accident" ? (
                             <AccidentClaimsPanel rentalId={r.id} onClose={() => setPanel(null)} />
                           ) : (

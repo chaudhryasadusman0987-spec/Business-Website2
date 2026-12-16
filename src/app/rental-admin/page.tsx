@@ -85,6 +85,12 @@ export default function RentalAdminPage() {
   const [showPw, setShowPw] = useState(false)
   const [tab, setTab] = useState("overview")
 
+  // Booking emails link to /rental-admin?tab=active&rental=<id>.
+  useEffect(() => {
+    const t = new URLSearchParams(window.location.search).get("tab")
+    if (t) setTab(t)
+  }, [])
+
   // The session lives in an httpOnly cookie, so ask the server who we are.
   // The main admin login also covers this page.
   useEffect(() => {

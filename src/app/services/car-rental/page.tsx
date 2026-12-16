@@ -10,6 +10,7 @@ import VehicleGrid from "@/components/car-rental/VehicleGrid"
 import { SITE_PHONE, SITE_PHONE_LOCAL, RENTAL_BRAND, RENTAL_LOCALITY } from "@/data/site"
 import { getFleetCounts } from "@/lib/db"
 import { withSocial } from "@/lib/seo"
+import { verificationEnabled } from "@/lib/rental-flags"
 
 // The fleet is dashboard-managed, so the hero counts have to be read at request
 // time — a car added in the dashboard should change "N cars on the yard" on the
@@ -238,7 +239,7 @@ export default async function CarRentalPage() {
       </section>
 
       {/* SECTION 3 — Vehicle grid + detail modal */}
-      <VehicleGrid initialVehicles={publicFleet} />
+      <VehicleGrid initialVehicles={publicFleet} verification={verificationEnabled()} />
 
       {/* SECTION 4 — Contact CTA */}
       <section className="bg-brand-navy on-dark py-14 lg:py-20">

@@ -11,6 +11,7 @@ import {
   AlertCircle,
   Car,
 } from "lucide-react"
+import BookingLinkButton from "./BookingLinkButton"
 import {
   blankVehicleInput,
   COMPLIANCE_DATES,
@@ -65,6 +66,7 @@ function toInput(v: RentalVehicle): VehicleInput {
     imageAlt: v.imageAlt,
     weeklyRate: v.weeklyRate,
     bond: v.bond,
+    bondAmount: v.bondAmount,
     insuranceExcess: v.insuranceExcess,
     status: v.status,
     sortOrder: v.sortOrder,
@@ -291,6 +293,7 @@ export default function VehiclesDbTab() {
                   </p>
                 </div>
                 <div className="flex items-center gap-2 flex-shrink-0">
+                  <BookingLinkButton vehicle={row} />
                   <button
                     onClick={() => saveRow(row)}
                     disabled={!dirty[row.id] && savedId !== row.id}
@@ -433,6 +436,13 @@ function VehicleFields({
         </Labeled>
         <Labeled label="Bond ($)">
           <Num value={v.bond} onChange={(bond) => onChange({ bond })} w="w-[110px]" />
+        </Labeled>
+        <Labeled label="Recommended bond – checkout ($)">
+          <Num
+            value={v.bondAmount ?? v.bond}
+            onChange={(bondAmount) => onChange({ bondAmount })}
+            w="w-[110px]"
+          />
         </Labeled>
         <Labeled label="Insurance Access Fee ($)">
           <Num

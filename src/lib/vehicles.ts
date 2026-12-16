@@ -32,6 +32,11 @@ export interface RentalVehicle {
   /** Security bond in AUD, refunded at the end. 0 hides the row. */
   bond: number
   /**
+   * Recommended bond for the card / BECS checkout (vehicles.bond_amount).
+   * Null = not set, use `bond`. See recommendedBond().
+   */
+  bondAmount?: number | null
+  /**
    * Insurance Access Fee (excess) in AUD for this car — what the renter pays
    * if at fault in an accident. Charged only after an admin approves a claim.
    */
@@ -100,6 +105,11 @@ export function isListed(v: Pick<RentalVehicle, "status">): boolean {
 }
 
 /** Can be rented / offered on right now. */
+/** The bond the checkout offers as "recommended" (and its maximum). */
+export function recommendedBond(v: Pick<RentalVehicle, "bond" | "bondAmount">): number {
+  return Math.max(0, Math.floor(v.bondAmount ?? v.bond ?? 0))
+}
+
 export function isBookable(v: Pick<RentalVehicle, "status">): boolean {
   return v.status === "available"
 }
@@ -113,6 +123,7 @@ export function toPublicVehicle(v: RentalVehicle): RentalVehicle {
     ...v,
     weeklyRate: isBookable(v) ? v.weeklyRate : 0,
     bond: isBookable(v) ? v.bond : 0,
+    bondAmount: isBookable(v) ? v.bondAmount : null,
     // Compliance dates are for the owner, not the public.
     regoExpiry: "",
     ctpExpiry: "",
@@ -192,6 +203,7 @@ export function blankVehicleInput(): VehicleInput {
     imageAlt: "",
     weeklyRate: 0,
     bond: 0,
+    bondAmount: null,
     insuranceExcess: 1250,
     status: "available",
     sortOrder: 0,

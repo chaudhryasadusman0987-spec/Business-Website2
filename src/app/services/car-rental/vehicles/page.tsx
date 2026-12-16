@@ -1,6 +1,7 @@
 import type { Metadata } from "next"
 import Link from "next/link"
 import VehicleGrid from "@/components/car-rental/VehicleGrid"
+import { verificationEnabled } from "@/lib/rental-flags"
 import JsonLd, { breadcrumbJsonLd } from "@/components/seo/JsonLd"
 import { HubLink, RelatedServices } from "@/components/seo/InternalLinks"
 import { getSpoke, serviceCrumbs } from "@/data/internal-links"
@@ -72,6 +73,7 @@ export default async function VehiclesPage() {
         intro="Open a car for its photos, specs and weekly rate, or go straight to the application."
         initialVehicles={fleet}
         priorityImages={2}
+        verification={verificationEnabled()}
       />
 
       {/* BOND INFO BOX — continues the grid's background so the strip reads as

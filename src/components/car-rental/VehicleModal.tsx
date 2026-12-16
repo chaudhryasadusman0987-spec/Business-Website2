@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { X, ChevronLeft, ChevronRight, Check, Upload, Phone } from "lucide-react"
 import ImageWithFallback from "@/components/ui/ImageWithFallback"
 import {
@@ -18,7 +18,10 @@ import {
   validateDob,
   validateEmail,
   validateLicence,
+  validateLicenceExpiry,
   validateMobile,
+  validateRentalDob,
+  validateRentalLicence,
   validateRequired,
   validateUpload,
   type FieldResult,
@@ -34,6 +37,8 @@ import {
 import { RENTAL_KEY_TERMS } from "@/lib/rental-terms"
 import { DEFAULT_INSURANCE_EXCESS, formatExcessShort } from "@/lib/insurance-excess"
 import { compressImage } from "@/lib/compressImage"
+import { bondChoices, resolveBond, type BondOption } from "@/lib/rental-bond"
+import { recommendedBond as vehicleRecommendedBond } from "@/lib/vehicles"
 // The /pure entry: the main "@stripe/stripe-js" entry injects stripe.js as a
 // side effect of being imported, which loaded ~200 KB of Stripe on every page
 // that prefetched the fleet. /pure only fetches it when loadStripe() runs.
@@ -59,6 +64,10 @@ interface Props {
   /** Opens straight into the negotiation form on the Details step — set when
    *  the visitor clicked "Make an offer" on the vehicle card. */
   openToOffer?: boolean
+  /** RENTAL_VERIFICATION_ENABLED (read server-side by the page). */
+  verification?: boolean
+  /** Opened from an admin booking link (/rent/[token]): price locked by the token. */
+  bookingLink?: { token: string; bondMode: "fixed" | "choose"; bondFixed: number | null }
 }
 
 /** Id of the price offer this browser made on a vehicle, if any. */
@@ -76,6 +85,7 @@ const EMPTY_FORM = {
   licenceNumber: "",
   licenceState: DEFAULT_LICENCE_STATE,
   dob: "",
+  licenceExpiry: "",
   address: "",
   phone: "",
   email: "",
@@ -86,21 +96,46 @@ type FormState = typeof EMPTY_FORM
 /** What /api/rental-payment/create-setup returns for the card / BECS checkout. */
 interface CheckoutInfo {
   rentalId: string
-  setupIntentId: string
+  paymentIntentId: string
   becsAllowed: boolean
   weeklyRate: number
-  bondWeeks: number
   bondAmount: number
+  totalToday: number
   consentSentence: string
   termsVersion: string
 }
 
-const STEPS = ["details", "apply", "payment"] as const
+/** /api/rental-application/* — the saved application and its step status. */
+interface StepInfo {
+  state: "todo" | "done" | "failed" | "waiting"
+  at: string | null
+}
+interface AppInfo {
+  rentalId: string
+  vehicleId: string
+  status: string
+  form: Omit<FormState, never>
+  weeklyRate: number
+  steps: Record<"details" | "identity" | "licence" | "signed" | "paid", StepInfo>
+  identityMessage: string | null
+}
+
+/** Where a saved application picks up again. */
+function nextViewFor(a: AppInfo): "verify" | "sign" | "payment" {
+  if (a.steps.identity.state !== "done" || a.steps.licence.state !== "done") return "verify"
+  if (a.steps.signed.state !== "done") return "sign"
+  return "payment"
+}
+
+const STEPS = ["details", "apply", "verify", "sign", "payment"] as const
 type View = (typeof STEPS)[number]
+const LEGACY_STEPS: readonly View[] = ["details", "apply", "payment"]
 
 const STEP_LABELS: Record<View, string> = {
-  details: "Details",
-  apply: "Your Info",
+  details: "Car",
+  apply: "Your Details",
+  verify: "Licence",
+  sign: "Sign",
   payment: "Payment",
 }
 
@@ -109,17 +144,29 @@ const STEP_LABELS: Record<View, string> = {
  * FieldResult; the tidied `value` is written back to the form so what gets
  * submitted is normalised (mobile spaced as 04XX XXX XXX, licence upper-cased).
  */
-const APPLY_CHECKS: {
-  field: keyof FormState
-  check: (form: FormState) => FieldResult
-}[] = [
+type ApplyCheck = { field: keyof FormState; check: (form: FormState) => FieldResult }
+
+/** RENTAL_VERIFICATION_ENABLED off: the original application checks. */
+const LEGACY_CHECKS: ApplyCheck[] = [
+  { field: "firstName", check: (f) => validateRequired(f.firstName, "First name") },
+  { field: "lastName", check: (f) => validateRequired(f.lastName, "Last name") },
+  { field: "licenceNumber", check: (f) => validateLicence(f.licenceNumber, f.licenceState) },
+  { field: "dob", check: (f) => validateDob(f.dob) },
+  { field: "address", check: (f) => validateRequired(f.address, "Address", 6) },
+  { field: "phone", check: (f) => validateMobile(f.phone) },
+  { field: "email", check: (f) => validateEmail(f.email) },
+]
+
+/** RENTAL_VERIFICATION_ENABLED on: age 21–75, expiry, fake-number check. */
+const APPLY_CHECKS: ApplyCheck[] = [
   { field: "firstName", check: (f) => validateRequired(f.firstName, "First name") },
   { field: "lastName", check: (f) => validateRequired(f.lastName, "Last name") },
   {
     field: "licenceNumber",
-    check: (f) => validateLicence(f.licenceNumber, f.licenceState),
+    check: (f) => validateRentalLicence(f.licenceNumber, f.licenceState),
   },
-  { field: "dob", check: (f) => validateDob(f.dob) },
+  { field: "licenceExpiry", check: (f) => validateLicenceExpiry(f.licenceExpiry) },
+  { field: "dob", check: (f) => validateRentalDob(f.dob) },
   { field: "address", check: (f) => validateRequired(f.address, "Address", 6) },
   { field: "phone", check: (f) => validateMobile(f.phone) },
   { field: "email", check: (f) => validateEmail(f.email) },
@@ -130,7 +177,11 @@ export default function VehicleModal({
   onClose,
   initialView = "details",
   openToOffer = false,
+  verification = false,
+  bookingLink,
 }: Props) {
+  const steps = verification ? STEPS : LEGACY_STEPS
+  const applyChecks = verification ? APPLY_CHECKS : LEGACY_CHECKS
   const [view, setView] = useState<View>(initialView)
   const [activeImg, setActiveImg] = useState(0)
   const [submitted, setSubmitted] = useState(false)
@@ -154,7 +205,21 @@ export default function VehicleModal({
   const [errors, setErrors] = useState<Record<string, string>>({})
   // Required before the customer can move from the application to payment —
   // the full lease agreement is signed later via the emailed signing link.
+  // Legacy flow: required before moving from the application to payment.
   const [termsAgreed, setTermsAgreed] = useState(false)
+  // ── Steps 1–4: saved application, licence verification, signing ──
+  const [app, setApp] = useState<AppInfo | null>(null)
+  const [appBusy, setAppBusy] = useState(false)
+  const [appError, setAppError] = useState("")
+  const [idBusy, setIdBusy] = useState(false)
+  const [idMessage, setIdMessage] = useState<string | null>(null)
+  const [agreement, setAgreement] = useState<{ text: string; hash: string } | null>(null)
+  const [scrolledToEnd, setScrolledToEnd] = useState(false)
+  const [signAgreed, setSignAgreed] = useState(false)
+  const [signName, setSignName] = useState("")
+  const [signBusy, setSignBusy] = useState(false)
+  const [signError, setSignError] = useState("")
+  const agreementBox = useRef<HTMLDivElement>(null)
 
   // ── Price negotiation ("Want to negotiate this price?") ──
   const [showOfferBox, setShowOfferBox] = useState(false)
@@ -173,7 +238,10 @@ export default function VehicleModal({
   const [counteredFrom, setCounteredFrom] = useState<number | null>(null)
 
   // ── Weekly subscription (card / BECS direct debit) ──
-  const [bondWeeks, setBondWeeks] = useState<0 | 1 | 2>(0)
+  const [bondOption, setBondOption] = useState<BondOption | null>(null)
+  const [bondCustom, setBondCustom] = useState("")
+  // "processing" = a BECS debit that is still clearing.
+  const [paidStatus, setPaidStatus] = useState<"active" | "processing" | null>(null)
   const [setupClientSecret, setSetupClientSecret] = useState("")
   const [checkout, setCheckout] = useState<CheckoutInfo | null>(null)
   const [setupLoading, setSetupLoading] = useState(false)
@@ -203,7 +271,17 @@ export default function VehicleModal({
     setApprovedPrice(null)
     setCounteredFrom(null)
     setTermsAgreed(false)
-    setBondWeeks(0)
+    setApp(null)
+    setAppError("")
+    setIdMessage(null)
+    setAgreement(null)
+    setScrolledToEnd(false)
+    setSignAgreed(false)
+    setSignName("")
+    setSignError("")
+    setBondOption(null)
+    setBondCustom("")
+    setPaidStatus(null)
     setSetupClientSecret("")
     setCheckout(null)
     setSetupLoading(false)
@@ -221,7 +299,8 @@ export default function VehicleModal({
   // may come back to find it approved — pick that up so the approved rate
   // applies automatically rather than making them re-negotiate.
   useEffect(() => {
-    if (!vehicle) return
+    // A booking link's price is locked — no negotiated rate applies.
+    if (!vehicle || bookingLink) return
     const negId = readOfferId(vehicle.id)
     if (!negId) return
     fetch(`/api/rental-payment/negotiate-price?id=${encodeURIComponent(negId)}`)
@@ -238,7 +317,46 @@ export default function VehicleModal({
       .catch(() => {
         /* keep listed price */
       })
-  }, [vehicle])
+  }, [vehicle, bookingLink])
+
+  // Resume: this browser's saved application for this car, if still open.
+  useEffect(() => {
+    if (!vehicle || !verification) return
+    let id = ""
+    try {
+      id = localStorage.getItem(`rental-app:${vehicle.id}`) || ""
+    } catch {
+      /* localStorage unavailable */
+    }
+    if (!id) return
+    fetch(`/api/rental-application/status?id=${encodeURIComponent(id)}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: AppInfo | null) => {
+        if (data && data.status === "pending_payment" && data.vehicleId === vehicle.id) {
+          setApp(data)
+          setForm((f) => ({ ...f, ...data.form }))
+          setIdMessage(data.identityMessage)
+        } else {
+          localStorage.removeItem(`rental-app:${vehicle.id}`)
+        }
+      })
+      .catch(() => {})
+  }, [vehicle, verification])
+
+  // Step 4: load the agreement text when the Sign step opens.
+  useEffect(() => {
+    if (view !== "sign" || !app || agreement) return
+    fetch(`/api/rental-application/agreement?id=${encodeURIComponent(app.rentalId)}`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => (d.text ? setAgreement(d) : setSignError(d.error || "Could not load the agreement.")))
+      .catch(() => setSignError("Could not load the agreement."))
+  }, [view, app, agreement])
+
+  // A short agreement that needs no scrolling counts as read to the end.
+  useEffect(() => {
+    const el = agreementBox.current
+    if (el && agreement && el.scrollHeight <= el.clientHeight + 8) setScrolledToEnd(true)
+  }, [agreement])
 
   // Lock body scroll while the modal is open.
   useEffect(() => {
@@ -278,8 +396,21 @@ export default function VehicleModal({
   // A negotiated rate approved by the owner replaces the listed rate for the
   // card / direct-debit subscription flow.
   const effectiveWeekly = approvedPrice ?? weekly
-  const bondAmountForWeeks = effectiveWeekly * bondWeeks
-  const cardTotalToday = effectiveWeekly + bondAmountForWeeks
+  // Bond options from the car's recommended bond. The server re-prices the
+  // same choice itself; these figures are only for display.
+  const recommendedBond = vehicleRecommendedBond(v)
+  const fixedBond = bookingLink?.bondMode === "fixed" ? Math.max(0, bookingLink.bondFixed ?? 0) : null
+  const bondOptions =
+    fixedBond != null
+      ? [{ option: "fixed" as BondOption, amount: fixedBond, label: fixedBond > 0 ? `${fixedBond} bond (agreed)` : "No bond (agreed)" }]
+      : bondChoices(recommendedBond)
+  const bondCheck = !bondOption
+    ? null
+    : fixedBond != null
+      ? ({ ok: true, option: "fixed", amount: fixedBond } as const)
+      : resolveBond(recommendedBond, bondOption, bondCustom)
+  const chosenBond = bondCheck?.ok ? bondCheck.amount : 0
+  const cardTotalToday = effectiveWeekly + chosenBond
 
   // Bank-transfer reference: the rego, or an id-based code for a car with no
   // rego entered yet.
@@ -329,7 +460,7 @@ export default function VehicleModal({
 
   /** Re-check one field on blur, so mistakes surface before the Next click. */
   const checkField = (field: keyof FormState) => {
-    const entry = APPLY_CHECKS.find((c) => c.field === field)
+    const entry = applyChecks.find((c) => c.field === field)
     if (!entry) return
     // An empty field the customer has not filled in yet should not be scolded.
     if (!String(form[field] ?? "").trim()) return
@@ -352,23 +483,153 @@ export default function VehicleModal({
     const e: Record<string, string> = {}
     const tidied: Partial<FormState> = {}
 
-    for (const { field, check } of APPLY_CHECKS) {
+    for (const { field, check } of applyChecks) {
       const result: FieldResult = check(form)
       if (result.ok) tidied[field] = result.value as never
       else e[field] = result.error
     }
 
-    // Both sides of the licence are required: they are the identity evidence
-    // a bank asks for when a renter disputes a charge. Keep any error from
-    // file selection rather than replacing it with "required".
-    if (errors.licenceFront) e.licenceFront = errors.licenceFront
-    else if (!licenceFront) e.licenceFront = "Upload the front of your licence"
-    if (errors.licenceBack) e.licenceBack = errors.licenceBack
-    else if (!licenceBack) e.licenceBack = "Upload the back of your licence"
+
+    // Legacy flow: both sides of the licence are the identity evidence a bank
+    // asks for in a dispute. (Verification mode uses Stripe Identity instead.)
+    if (!verification) {
+      if (errors.licenceFront) e.licenceFront = errors.licenceFront
+      else if (!licenceFront) e.licenceFront = "Upload the front of your licence"
+      if (errors.licenceBack) e.licenceBack = errors.licenceBack
+      else if (!licenceBack) e.licenceBack = "Upload the back of your licence"
+    }
 
     if (Object.keys(tidied).length) setForm((f) => ({ ...f, ...tidied }))
     setErrors(e)
     return Object.keys(e).length === 0
+  }
+
+  const saveApp = (data: AppInfo) => {
+    setApp(data)
+    setIdMessage(data.identityMessage)
+    try {
+      localStorage.setItem(`rental-app:${v.id}`, data.rentalId)
+    } catch {
+      /* localStorage unavailable — progress is still saved server-side */
+    }
+  }
+
+  const refreshApp = async (): Promise<AppInfo | null> => {
+    if (!app) return null
+    const r = await fetch(`/api/rental-application/status?id=${encodeURIComponent(app.rentalId)}`, { cache: "no-store" })
+    if (!r.ok) return null
+    const data: AppInfo = await r.json()
+    saveApp(data)
+    return data
+  }
+
+  /** Step 1 — saves the details server-side (validated there too). */
+  const submitDetails = async () => {
+    if (!validateApply()) return
+    setAppBusy(true)
+    setAppError("")
+    try {
+      const res = await fetch("/api/rental-application/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...form,
+          rentalId: app?.rentalId,
+          vehicleId: v.id,
+          negotiationId: readOfferId(v.id),
+          bookingToken: bookingLink?.token,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        if (data.errors) setErrors(data.errors)
+        setAppError(data.error || "Could not save your details.")
+        return
+      }
+      saveApp(data)
+      setAgreement(null) // details changed → the agreement text changes too
+      setScrolledToEnd(false)
+      setSignAgreed(false)
+      setView(nextViewFor(data))
+    } catch {
+      setAppError("Could not save your details. Please try again.")
+    } finally {
+      setAppBusy(false)
+    }
+  }
+
+  /** Step 2 — Stripe Identity licence + selfie check, then wait for the result. */
+  const startIdentity = async () => {
+    if (!app) return
+    setIdBusy(true)
+    setIdMessage(null)
+    try {
+      const res = await fetch("/api/rental-application/identity", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rentalId: app.rentalId }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        setIdMessage(data.error || "Licence verification isn't available right now.")
+        return
+      }
+      if (data.clientSecret) {
+        const stripe = await getStripe()
+        if (!stripe) {
+          setIdMessage("Licence verification isn't available right now. Please call us.")
+          return
+        }
+        const { error } = await stripe.verifyIdentity(data.clientSecret)
+        if (error && error.code !== "session_cancelled") setIdMessage(error.message || null)
+      }
+      // The result takes a few seconds after the scan; poll for up to ~90s.
+      for (let i = 0; i < 45; i++) {
+        const a = await refreshApp()
+        if (!a || a.steps.identity.state !== "waiting") break
+        await new Promise((r) => setTimeout(r, 2000))
+      }
+    } catch {
+      setIdMessage("Something went wrong. Please try again.")
+    } finally {
+      setIdBusy(false)
+    }
+  }
+
+  /** Step 4 — sign the agreement. */
+  const submitSignature = async () => {
+    if (!app || !agreement) return
+    setSignBusy(true)
+    setSignError("")
+    try {
+      const res = await fetch("/api/rental-application/sign", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rentalId: app.rentalId,
+          typedName: signName,
+          agreed: signAgreed,
+          scrolledToEnd,
+          hash: agreement.hash,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        if (res.status === 409) {
+          setAgreement(null)
+          setScrolledToEnd(false)
+          setSignAgreed(false)
+        }
+        setSignError(data.error || "Could not record your signature.")
+        return
+      }
+      await refreshApp()
+      setView("payment")
+    } catch {
+      setSignError("Could not record your signature. Please try again.")
+    } finally {
+      setSignBusy(false)
+    }
   }
 
   /**
@@ -394,6 +655,8 @@ export default function VehicleModal({
       fd.append("bondPaidOnline", String(includeBond))
       fd.append("totalAmount", String(totalFirst))
       fd.append("paymentStatus", "transfer-claimed")
+      if (app) fd.append("applicationId", app.rentalId)
+      if (bookingLink) fd.append("bookingToken", bookingLink.token)
       if (licenceFront) fd.append("licenceFront", licenceFront)
       if (licenceBack) fd.append("licenceBack", licenceBack)
 
@@ -403,6 +666,9 @@ export default function VehicleModal({
       })
       if (!res.ok) throw new Error(`Request failed (${res.status})`)
       setSubmitted(true)
+      try {
+        localStorage.removeItem(`rental-app:${v.id}`)
+      } catch {}
     } catch (e) {
       console.error(e)
       setPayError(`Submission failed. Please call us on ${SITE_PHONE}`)
@@ -421,19 +687,34 @@ export default function VehicleModal({
   /** Records the application (priced server-side), uploads both sides of the
    *  licence against it, then switches to the card/BECS form. */
   const handleContinueToCardPayment = async () => {
-    setSetupLoading(true)
     setSetupError("")
+    if (!bondCheck) {
+      setSetupError("Please choose a bond option.")
+      return
+    }
+    if (!bondCheck.ok) {
+      setSetupError(bondCheck.error)
+      return
+    }
+    setSetupLoading(true)
     try {
       const res = await fetch("/api/rental-payment/create-setup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          ...form,
-          vehicleId: v.id,
-          // The server prices the rental itself; an approved offer is
-          // looked up by id rather than trusting a rate sent from here.
-          negotiationId: readOfferId(v.id),
-          bondWeeks,
+          ...(verification
+            ? // The server prices everything from the signed application.
+              { rentalId: app?.rentalId }
+            : {
+                ...form,
+                vehicleId: v.id,
+                // Priced server-side: an approved offer or booking link is
+                // looked up by id, never a rate sent from here.
+                negotiationId: readOfferId(v.id),
+                bookingToken: bookingLink?.token,
+              }),
+          bondOption,
+          bondCustomAmount: bondOption === "custom" ? bondCustom.trim() : undefined,
         }),
       })
       const data = await res.json()
@@ -442,31 +723,33 @@ export default function VehicleModal({
         return
       }
 
-      for (const [side, file] of [
-        ["front", licenceFront],
-        ["back", licenceBack],
-      ] as const) {
-        if (!file) throw new Error("licence")
-        const fd = new FormData()
-        fd.append("rentalId", data.rentalId)
-        fd.append("side", side)
-        fd.append("file", await compressImage(file))
-        const up = await fetch("/api/rental-payment/licence", { method: "POST", body: fd })
-        if (!up.ok) {
-          const upData = await up.json().catch(() => ({}))
-          setSetupError(upData.error || `Could not upload the ${side} of your licence.`)
-          return
+      if (!verification) {
+        for (const [side, file] of [
+          ["front", licenceFront],
+          ["back", licenceBack],
+        ] as const) {
+          if (!file) throw new Error("licence")
+          const fd = new FormData()
+          fd.append("rentalId", data.rentalId)
+          fd.append("side", side)
+          fd.append("file", await compressImage(file))
+          const up = await fetch("/api/rental-payment/licence", { method: "POST", body: fd })
+          if (!up.ok) {
+            const upData = await up.json().catch(() => ({}))
+            setSetupError(upData.error || `Could not upload the ${side} of your licence.`)
+            return
+          }
         }
       }
 
       setSetupClientSecret(data.clientSecret)
       setCheckout({
         rentalId: data.rentalId,
-        setupIntentId: data.setupIntentId,
+        paymentIntentId: data.paymentIntentId,
         becsAllowed: Boolean(data.becsAllowed),
         weeklyRate: Number(data.weeklyRate),
-        bondWeeks: Number(data.bondWeeks),
         bondAmount: Number(data.bondAmount),
+        totalToday: Number(data.totalToday),
         consentSentence: data.consentSentence,
         termsVersion: data.termsVersion,
       })
@@ -516,7 +799,7 @@ export default function VehicleModal({
     }
   }
 
-  const stepIndex = STEPS.indexOf(view)
+  const stepIndex = steps.indexOf(view)
 
   return (
     <div
@@ -534,7 +817,7 @@ export default function VehicleModal({
         {/* ── Top bar — step indicator + close ── */}
         <div className="flex items-center justify-between px-5 py-3 border-b border-line flex-shrink-0 bg-white z-10 on-light">
           <div className="flex items-center gap-2">
-            {STEPS.map((s, i) => {
+            {steps.map((s, i) => {
               const done = submitted || i < stepIndex
               return (
                 <div key={s} className="flex items-center gap-1.5">
@@ -558,7 +841,7 @@ export default function VehicleModal({
                   >
                     {STEP_LABELS[s]}
                   </span>
-                  {i < STEPS.length - 1 && (
+                  {i < steps.length - 1 && (
                     <div
                       className={`w-6 h-px ml-1 ${
                         done ? "bg-brand-primary" : "bg-line"
@@ -700,7 +983,7 @@ export default function VehicleModal({
 
               {/* Price negotiation — offer a different weekly rate for the owner to approve.
                   Deliberately prominent: a full card, not a small text link, so it can't be missed. */}
-              {weekly > 0 && approvedPrice == null && (
+              {weekly > 0 && approvedPrice == null && !bookingLink && (
                 <div className="mx-5 mt-4">
                   {!showOfferBox ? (
                     <button
@@ -1044,6 +1327,23 @@ export default function VehicleModal({
                   {errors.dob && <p className={err}>{errors.dob}</p>}
                 </div>
 
+                {verification && (
+                <div>
+                  <label className={lbl} htmlFor="licenceExpiry">
+                    Licence Expiry Date *
+                  </label>
+                  <input
+                    id="licenceExpiry"
+                    type="date"
+                    value={form.licenceExpiry}
+                    onChange={(e) => set("licenceExpiry", e.target.value)}
+                    onBlur={() => checkField("licenceExpiry")}
+                    className={inp}
+                  />
+                  {errors.licenceExpiry && <p className={err}>{errors.licenceExpiry}</p>}
+                </div>
+                )}
+
                 <div>
                   <label className={lbl} htmlFor="address">
                     Address *
@@ -1097,8 +1397,9 @@ export default function VehicleModal({
                   </div>
                 </div>
 
-                {/* Licence upload — a <label htmlFor> opens the hidden file input,
-                    so no ref juggling is needed inside the map. */}
+                {/* Licence upload (legacy flow) — a <label htmlFor> opens the
+                    hidden file input, so no ref juggling is needed inside the map. */}
+                {!verification && (
                 <div>
                   <span className={lbl}>Upload Driving Licence *</span>
                   <p className="text-[11px] text-muted -mt-1 mb-2">
@@ -1176,6 +1477,7 @@ export default function VehicleModal({
                     ))}
                   </div>
                 </div>
+                )}
               </div>
 
               {/* Condensed terms + required acknowledgement before the customer
@@ -1197,6 +1499,13 @@ export default function VehicleModal({
                 </a>
               </div>
 
+              {verification ? (
+              <p className="mb-4 text-[12px] text-muted">
+                Next we verify your driving licence with a quick photo and
+                selfie, then you read and sign the full rental agreement.
+              </p>
+              ) : (
+              <>
               <p className="mb-3 text-[13px] text-muted">
                 By applying you agree to our{" "}
                 <a href="/rental-terms" target="_blank" rel="noopener noreferrer" className="font-semibold text-accent underline">
@@ -1218,6 +1527,15 @@ export default function VehicleModal({
                 </span>
               </label>
 
+              </>
+              )}
+
+              {appError && (
+                <div className="bg-red-50 border border-red-200 rounded-[10px] p-3 mb-4">
+                  <p className="text-red-600 text-[13px]">{appError}</p>
+                </div>
+              )}
+
               <div className="flex gap-3">
                 <button
                   type="button"
@@ -1228,16 +1546,185 @@ export default function VehicleModal({
                 </button>
                 <button
                   type="button"
-                  disabled={!termsAgreed}
+                  disabled={verification ? appBusy : !termsAgreed}
                   onClick={() => {
-                    if (validateApply()) {
+                    if (verification) {
+                      submitDetails()
+                    } else if (validateApply()) {
                       setErrors({})
                       setView("payment")
                     }
                   }}
                   className="flex-[2] bg-brand-primary text-white rounded-btn h-12 font-semibold text-[15px] hover:bg-brand-hover disabled:bg-[#b0bec5] disabled:cursor-not-allowed transition-all"
                 >
-                  Next: Payment →
+                  {verification ? (appBusy ? "Saving…" : "Next: Verify Licence →") : "Next: Payment →"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* ═══ VIEW 3 — LICENCE VERIFICATION (Stripe Identity) + NUMBER CHECK ═══ */}
+          {view === "verify" && !submitted && (
+            <div className="view-in p-6 max-w-[600px] mx-auto">
+              <h3 className="font-bold text-[20px] text-[#1a1a2e] mb-1">Verify your driving licence</h3>
+              <p className="text-[13px] text-muted mb-5">
+                Stripe Identity will ask you to photograph your physical driving
+                licence and take a live selfie. It takes about 2 minutes. We
+                then check the licence matches the details you entered.
+              </p>
+              <div className="bg-surface rounded-card p-4 mb-5 space-y-2 on-light">
+                {[
+                  ["Licence photo + live selfie verified", app?.steps.identity.state],
+                  ["Licence number matches your licence", app?.steps.licence.state],
+                ].map(([label, state]) => (
+                  <div key={label} className="flex items-center gap-2 text-[13px]">
+                    <span
+                      className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                        state === "done"
+                          ? "bg-[#0f6e56] text-white"
+                          : state === "failed"
+                            ? "bg-red-500 text-white"
+                            : "bg-line text-muted"
+                      }`}
+                    >
+                      {state === "done" ? "✓" : state === "failed" ? "!" : "•"}
+                    </span>
+                    <span className="text-[#1a1a2e]">{label}</span>
+                    {state === "waiting" && <span className="text-muted text-[12px]">checking…</span>}
+                  </div>
+                ))}
+              </div>
+
+              {idMessage && (
+                <div className="bg-red-50 border border-red-200 rounded-[10px] p-3 mb-4">
+                  <p className="text-red-600 text-[13px]">{idMessage}</p>
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-3">
+                <button
+                  type="button"
+                  onClick={() => setView("apply")}
+                  disabled={idBusy}
+                  className="flex-1 border-2 border-line text-muted rounded-btn h-12 font-semibold text-[14px] hover:border-brand-primary disabled:opacity-40"
+                >
+                  ← Edit my details
+                </button>
+                {app && nextViewFor(app) !== "verify" ? (
+                  <button
+                    type="button"
+                    onClick={() => setView("sign")}
+                    className="flex-[2] bg-brand-primary text-white rounded-btn h-12 font-semibold text-[15px] hover:bg-brand-hover"
+                  >
+                    Next: Read &amp; Sign →
+                  </button>
+                ) : app?.steps.identity.state === "waiting" && !idBusy ? (
+                  <button
+                    type="button"
+                    onClick={() => refreshApp()}
+                    className="flex-[2] bg-brand-primary text-white rounded-btn h-12 font-semibold text-[15px] hover:bg-brand-hover"
+                  >
+                    Check result again
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={startIdentity}
+                    disabled={idBusy || !app}
+                    className="flex-[2] bg-brand-primary text-white rounded-btn h-12 font-semibold text-[15px] hover:bg-brand-hover disabled:bg-[#b0bec5]"
+                  >
+                    {idBusy
+                      ? "Verifying…"
+                      : app?.steps.identity.state === "todo"
+                        ? "Verify my licence"
+                        : "Scan my licence again"}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ═══ VIEW 4 — READ & SIGN ═══ */}
+          {view === "sign" && !submitted && (
+            <div className="view-in p-6 max-w-[680px] mx-auto">
+              <h3 className="font-bold text-[20px] text-[#1a1a2e] mb-1">Read &amp; sign your rental agreement</h3>
+              <p className="text-[13px] text-muted mb-4">
+                Scroll to the end to enable signing. You&apos;ll get a signed PDF copy by email.
+              </p>
+              <div
+                ref={agreementBox}
+                onScroll={(e) => {
+                  const el = e.currentTarget
+                  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 8) setScrolledToEnd(true)
+                }}
+                className="border-2 border-line rounded-card p-4 h-[340px] overflow-y-auto text-[12px] text-[#333] leading-relaxed bg-[#fcfcff] mb-4"
+                aria-label="Rental agreement"
+                tabIndex={0}
+              >
+                {!agreement ? (
+                  <p className="text-muted">Loading agreement…</p>
+                ) : (
+                  agreement.text.split("\n").map((line, i) =>
+                    line.startsWith("# ") ? (
+                      <p key={i} className="font-bold text-[13px] text-[#1a1a2e] mt-3 mb-1">
+                        {line.slice(2)}
+                      </p>
+                    ) : line.trim() ? (
+                      <p key={i} className={i === 0 ? "font-bold text-[14px] text-[#1a1a2e]" : "mb-1"}>
+                        {line}
+                      </p>
+                    ) : (
+                      <div key={i} className="h-1" />
+                    ),
+                  )
+                )}
+              </div>
+
+              <label className={`flex items-start gap-3 mb-3 ${scrolledToEnd ? "cursor-pointer" : "opacity-50"}`}>
+                <input
+                  type="checkbox"
+                  checked={signAgreed}
+                  disabled={!scrolledToEnd}
+                  onChange={(e) => setSignAgreed(e.target.checked)}
+                  className="mt-1 accent-[#7f85f7] w-4 h-4"
+                />
+                <span className="text-[13px] text-[#1a1a2e] font-medium">I have read and agree to this rental agreement</span>
+              </label>
+              <label className={lbl} htmlFor="signName">
+                Type your full name as on your licence to sign *
+              </label>
+              <input
+                id="signName"
+                value={signName}
+                onChange={(e) => setSignName(e.target.value)}
+                autoComplete="name"
+                className={`${inp} mb-4`}
+                placeholder={app ? `${app.form.firstName} ${app.form.lastName}` : "Full name"}
+              />
+              {!scrolledToEnd && agreement && (
+                <p className="text-[12px] text-muted mb-3">↓ Scroll to the end of the agreement to sign.</p>
+              )}
+              {signError && (
+                <div className="bg-red-50 border border-red-200 rounded-[10px] p-3 mb-4">
+                  <p className="text-red-600 text-[13px]">{signError}</p>
+                </div>
+              )}
+              <div className="flex gap-3">
+                <button
+                  type="button"
+                  onClick={() => setView("verify")}
+                  disabled={signBusy}
+                  className="flex-1 border-2 border-line text-muted rounded-btn h-12 font-semibold text-[14px] hover:border-brand-primary disabled:opacity-40"
+                >
+                  ← Back
+                </button>
+                <button
+                  type="button"
+                  onClick={submitSignature}
+                  disabled={!scrolledToEnd || !signAgreed || signName.trim().split(/\s+/).length < 2 || signBusy || !agreement}
+                  className="flex-[2] bg-brand-primary text-white rounded-btn h-12 font-semibold text-[15px] hover:bg-brand-hover disabled:bg-[#b0bec5] disabled:cursor-not-allowed"
+                >
+                  {signBusy ? "Signing…" : "✍️ Sign agreement"}
                 </button>
               </div>
             </div>
@@ -1276,7 +1763,13 @@ export default function VehicleModal({
                 </div>
               )}
 
-              {/* Bond toggle card */}
+              <p className="text-[13px] text-muted mb-4">
+                <strong className="text-[#1a1a2e]">Direct debit / card:</strong> choose your
+                bond on the next screen (no bond, a preset or your own amount) and
+                see today&apos;s total before you pay.
+              </p>
+
+              {/* Bond toggle card — bank transfer only; card / BECS choose on the next screen */}
               <div className="bg-surface border border-line rounded-card p-4 mb-5 on-light">
                 <label className="flex items-start gap-3 cursor-pointer">
                   <input
@@ -1287,7 +1780,7 @@ export default function VehicleModal({
                   />
                   <div className="flex-1">
                     <p className="font-semibold text-[14px] text-[#1a1a2e]">
-                      Also pay security bond now
+                      Bank transfer: also pay security bond now
                       <span className="text-[#0f6e56] font-bold ml-2">
                         +${bond.toFixed(2)}
                       </span>
@@ -1305,7 +1798,7 @@ export default function VehicleModal({
               <div className="bg-brand-tint rounded-card p-4 mb-5 flex items-center justify-between on-light">
                 <div>
                   <p className="text-[11px] font-semibold text-accent uppercase tracking-wider">
-                    Paying today
+                    Paying today by bank transfer
                   </p>
                   <p className="text-[11px] text-accent mt-0.5">
                     {includeBond ? "1 week rent + bond" : "1 week rent only"}
@@ -1366,18 +1859,18 @@ export default function VehicleModal({
               {!includeBond && (
                 <div className="bg-[#fff8e1] border border-[#f0c040] rounded-[10px] p-3 mb-4">
                   <p className="text-[12px] text-[#7d5a00]">
-                    💡 Bond (${bond.toFixed(2)}) will be collected in person, in
-                    cash or card, when you pick up the vehicle.
+                    💡 Bank transfer: the bond (${bond.toFixed(2)}) will be collected
+                    in person, in cash or card, when you pick up the vehicle.
                   </p>
                 </div>
               )}
 
               <button
                 type="button"
-                onClick={() => setView("apply")}
+                onClick={() => setView(verification ? "sign" : "apply")}
                 className="text-[13px] text-muted hover:text-accent transition-colors"
               >
-                ← Back to details
+                {verification ? "← Back to agreement" : "← Back to details"}
               </button>
             </div>
           )}
@@ -1397,23 +1890,22 @@ export default function VehicleModal({
                 Security Bond
               </h3>
               <p className="text-[13px] text-muted mb-5">
-                Pay the bond online now, or skip it and pay in person at
-                pickup. After today, ${effectiveWeekly.toFixed(2)} is
-                auto-debited every week.
+                Choose how much refundable bond to pay today — the same
+                options apply to card and bank direct debit. After today,
+                ${effectiveWeekly.toFixed(2)} is charged every week.
               </p>
 
-              <div className="flex flex-col gap-2.5 mb-5">
-                {(
-                  [
-                    { val: 0 as const, label: "No bond", sub: "Card only — pay bond in person at pickup" },
-                    { val: 1 as const, label: "1 week bond", sub: `$${effectiveWeekly.toFixed(2)}` },
-                    { val: 2 as const, label: "2 week bond", sub: `$${(effectiveWeekly * 2).toFixed(2)}` },
-                  ]
-                ).map((opt) => (
+              <div className="flex flex-col gap-2.5 mb-5" role="radiogroup" aria-label="Bond">
+                {[
+                  ...bondOptions.map((o) => ({ val: o.option, label: o.label })),
+                  ...(recommendedBond > 0 && fixedBond == null
+                    ? [{ val: "custom" as BondOption, label: "Enter my own amount" }]
+                    : []),
+                ].map((opt) => (
                   <label
                     key={opt.val}
                     className={`flex items-center justify-between border-2 rounded-[10px] p-3 cursor-pointer transition-all ${
-                      bondWeeks === opt.val
+                      bondOption === opt.val
                         ? "border-brand-primary bg-brand-tint on-light"
                         : "border-line"
                     }`}
@@ -1421,28 +1913,58 @@ export default function VehicleModal({
                     <div className="flex items-center gap-2">
                       <input
                         type="radio"
-                        checked={bondWeeks === opt.val}
-                        onChange={() => setBondWeeks(opt.val)}
+                        name="bondOption"
+                        checked={bondOption === opt.val}
+                        onChange={() => {
+                          setBondOption(opt.val)
+                          setSetupError("")
+                        }}
                         className="accent-[#7f85f7]"
                       />
                       <span className="text-[13px] font-medium">{opt.label}</span>
                     </div>
-                    <span className="text-[12px] text-muted">{opt.sub}</span>
                   </label>
                 ))}
+                {bondOption === "custom" && (
+                  <div className="pl-1">
+                    <label htmlFor="bondCustom" className={lbl}>
+                      Your bond amount (whole dollars, $0–${recommendedBond})
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[15px] font-semibold text-[#1a1a2e]">$</span>
+                      <input
+                        id="bondCustom"
+                        inputMode="numeric"
+                        value={bondCustom}
+                        onChange={(e) => {
+                          setBondCustom(e.target.value.replace(/[^0-9]/g, ""))
+                          setSetupError("")
+                        }}
+                        className={`${inp} max-w-[160px]`}
+                        placeholder="e.g. 150"
+                      />
+                    </div>
+                    {bondCheck && !bondCheck.ok && bondCustom !== "" && (
+                      <p className={err}>{bondCheck.error}</p>
+                    )}
+                  </div>
+                )}
               </div>
 
-              <div className="bg-brand-tint rounded-[10px] p-3 flex justify-between items-center mb-2 on-light">
-                <span className="text-[13px] text-accent">Total charged today</span>
-                <span className="font-bold text-[16px] text-accent">
-                  ${cardTotalToday.toFixed(2)}
-                </span>
+              <div className="bg-brand-tint rounded-[10px] p-3 mb-2 on-light text-[13px] text-accent">
+                {bondCheck?.ok ? (
+                  <span className="font-semibold">
+                    First week ${effectiveWeekly.toFixed(2)} + Bond ${chosenBond.toFixed(2)} ={" "}
+                    <span className="font-bold text-[16px]">Total today ${cardTotalToday.toFixed(2)}</span>
+                  </span>
+                ) : (
+                  <span>Choose a bond option to see today&apos;s total.</span>
+                )}
               </div>
               <p className="text-[11px] text-muted mb-5">
-                After today, ${effectiveWeekly.toFixed(2)} is auto-debited
-                every week. Cancel anytime when you return the vehicle.
-                Paying by bank direct debit (preferred) requires at least a
-                1 week bond.
+                After today, ${effectiveWeekly.toFixed(2)} is charged every
+                week until you return the car. The bond is refunded at the end
+                of the rental.
               </p>
 
               {setupError && (
@@ -1463,7 +1985,7 @@ export default function VehicleModal({
                 <button
                   type="button"
                   onClick={handleContinueToCardPayment}
-                  disabled={setupLoading}
+                  disabled={setupLoading || !bondCheck?.ok}
                   className="flex-[2] bg-brand-primary text-white rounded-btn h-12 font-semibold text-[15px] hover:bg-brand-hover disabled:bg-[#b0bec5] transition-all flex items-center justify-center gap-2"
                 >
                   {setupLoading ? (
@@ -1500,10 +2022,17 @@ export default function VehicleModal({
                 }}
               >
                 <StripeSetupForm
+                  signHere={!verification}
                   vehicle={v}
                   form={form}
                   checkout={checkout}
-                  onSuccess={() => setSubmitted(true)}
+                  onSuccess={(status) => {
+                    setPaidStatus(status)
+                    setSubmitted(true)
+                    try {
+                      localStorage.removeItem(`rental-app:${v.id}`)
+                    } catch {}
+                  }}
                   onBack={() => setPayMethod("card-bond")}
                 />
               </Elements>
@@ -1731,7 +2260,7 @@ export default function VehicleModal({
               <div className="flex gap-3">
                 <button
                   type="button"
-                  onClick={() => setView("apply")}
+                  onClick={() => setView(verification ? "sign" : "apply")}
                   disabled={paySubmitting}
                   className="flex-1 border-2 border-line text-muted rounded-btn h-12 font-semibold text-[14px] hover:border-brand-primary hover:text-accent disabled:opacity-40 transition-all"
                 >
@@ -1770,7 +2299,9 @@ export default function VehicleModal({
 
               <h3 className="font-bold text-[22px] text-[#1a1a2e] mb-2">
                 {payMethod === "card-pay"
-                  ? "Payment Successful! 🎉"
+                  ? paidStatus === "processing"
+                    ? "Direct Debit Submitted ⏳"
+                    : "Payment Successful! 🎉"
                   : "Application Submitted! 🎉"}
               </h3>
 
@@ -1791,7 +2322,9 @@ export default function VehicleModal({
                     [
                       "1",
                       payMethod === "card-pay"
-                        ? "Your card payment has been confirmed"
+                        ? paidStatus === "processing"
+                          ? "Your bank debit is processing (2–3 business days) — we email you when it clears"
+                          : "Your payment has been confirmed"
                         : "We verify your bank transfer",
                     ],
                     ["2", `Email confirmation sent to ${form.email}`],
@@ -1884,16 +2417,19 @@ export default function VehicleModal({
 }
 
 function StripeSetupForm({
+  signHere,
   vehicle,
   form,
   checkout,
   onSuccess,
   onBack,
 }: {
+  /** Legacy flow: the typed-name signature happens here (no separate Sign step). */
+  signHere: boolean
   vehicle: RentalVehicle
   form: FormState
   checkout: CheckoutInfo
-  onSuccess: () => void
+  onSuccess: (status: "active" | "processing") => void
   onBack: () => void
 }) {
   const stripe = useStripe()
@@ -1908,20 +2444,17 @@ function StripeSetupForm({
   const [cardholderName, setCardholderName] = useState("")
   const [consent, setConsent] = useState(false)
   const [typedName, setTypedName] = useState("")
+  // Set once money has moved but finishing the booking failed — blocks a
+  // second payment.
+  const [paid, setPaid] = useState(false)
 
   const fmt = (n: number) => `$${n.toFixed(2)}`
-  const { weeklyRate, bondWeeks, bondAmount } = checkout
-  const totalToday = weeklyRate + bondAmount
+  const { weeklyRate, bondAmount, totalToday } = checkout
   const isBecs = methodType === "au_becs_debit"
-  const becsNeedsBond = isBecs && bondWeeks < 1
 
   const handlePay = async () => {
     if (!stripe || !elements) return
     setError("")
-    if (becsNeedsBond) {
-      setError("Direct debit needs a bond of at least 1 week — go back and choose one, or pay by card.")
-      return
-    }
     if (!isBecs && cardholderName.trim().length < 3) {
       setError("Enter the name exactly as it appears on your card.")
       return
@@ -1930,7 +2463,7 @@ function StripeSetupForm({
       setError("Please tick the box to agree to the weekly charges.")
       return
     }
-    if (!typedName.trim().includes(" ")) {
+    if (signHere && !typedName.trim().includes(" ")) {
       setError("Please type your full name (first and last) to sign.")
       return
     }
@@ -1943,36 +2476,40 @@ function StripeSetupForm({
       return
     }
 
-    // Record the agreement before any card or bank details are confirmed.
-    try {
-      const res = await fetch("/api/rental-payment/accept-terms", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          rentalId: checkout.rentalId,
-          typedName,
-          agreed: consent,
-          termsVersion: checkout.termsVersion,
-        }),
-      })
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}))
-        setError(data.error || "Could not record your agreement. Please try again.")
+    // Legacy flow: record the agreement before any card or bank details are
+    // confirmed. (Verification mode signed the full agreement at Step 4.)
+    if (signHere) {
+      try {
+        const res = await fetch("/api/rental-payment/accept-terms", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            rentalId: checkout.rentalId,
+            typedName,
+            agreed: consent,
+            termsVersion: checkout.termsVersion,
+          }),
+        })
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}))
+          setError(data.error || "Could not record your agreement. Please try again.")
+          setProcessing(false)
+          return
+        }
+      } catch {
+        setError("Could not record your agreement. Please try again.")
         setProcessing(false)
         return
       }
-    } catch {
-      setError("Could not record your agreement. Please try again.")
-      setProcessing(false)
-      return
     }
 
-    // 3D Secure is requested on every card (see create-setup), so Stripe.js
-    // opens the bank's verification step here before the setup completes.
-    // The cardholder name is sent as typed — not copied from the application
-    // — so the server can compare it with the licence name. BECS collects
-    // the account holder's name in the PaymentElement itself.
-    const { error: confirmError, setupIntent } = await stripe.confirmSetup({
+    // One payment for today's total. 3D Secure is requested on every card
+    // (see create-setup); Stripe.js shows the bank's check right here
+    // (requires_action) and only returns once it is passed or failed. The
+    // cardholder name is sent as typed — not copied from the application —
+    // so the server can compare it with the licence name. BECS collects the
+    // account holder's name in the PaymentElement itself.
+    const { error: confirmError, paymentIntent } = await stripe.confirmPayment({
       elements,
       confirmParams: {
         return_url: `${window.location.origin}/services/car-rental?payment=success`,
@@ -1992,12 +2529,14 @@ function StripeSetupForm({
     })
 
     if (confirmError) {
-      setError(confirmError.message || "Payment setup failed. Please try again.")
+      // A decline or failed 3D Secure leaves the payment open, so the renter
+      // can fix the details or use another card and press Pay again.
+      setError(friendlyPaymentError(confirmError))
       setProcessing(false)
       return
     }
-    if (setupIntent?.status !== "succeeded" && setupIntent?.status !== "processing") {
-      setError("Your bank didn't confirm the card. Please try again.")
+    if (paymentIntent?.status !== "succeeded" && paymentIntent?.status !== "processing") {
+      setError("Your bank didn't confirm the payment. Please try again or use another card.")
       setProcessing(false)
       return
     }
@@ -2008,18 +2547,24 @@ function StripeSetupForm({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           rentalId: checkout.rentalId,
-          setupIntentId: checkout.setupIntentId,
+          paymentIntentId: paymentIntent.id,
         }),
       })
-      const data = await res.json()
-      if (data.error) {
-        setError(data.error)
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || data.error) {
+        // The money has moved; don't invite a second payment.
+        setError(
+          data.error ||
+            `Your payment went through but we couldn't finish the booking. Please call us on ${SITE_PHONE}.`,
+        )
+        setPaid(true)
         setProcessing(false)
         return
       }
-      onSuccess()
+      onSuccess(data.status === "processing" ? "processing" : "active")
     } catch {
-      setError("Could not start your weekly rental. Please call us for help.")
+      setError(`Your payment went through but we couldn't finish the booking. Please call us on ${SITE_PHONE}.`)
+      setPaid(true)
       setProcessing(false)
     }
   }
@@ -2046,25 +2591,24 @@ function StripeSetupForm({
             <span className="text-muted">1 week rent (today)</span>
             <span className="font-semibold text-[#1a1a2e]">{fmt(weeklyRate)}</span>
           </div>
-          {bondWeeks > 0 ? (
-            <div className="flex justify-between text-[13px]">
-              <span className="text-muted">
-                Security bond ({bondWeeks} week{bondWeeks > 1 ? "s" : ""})
-                <span className="text-muted text-[11px] ml-1">refundable</span>
-              </span>
-              <span className="font-semibold text-[#1a1a2e]">{fmt(bondAmount)}</span>
-            </div>
-          ) : (
-            <div className="flex justify-between text-[12px] text-muted italic">
-              <span>Bond — pay at pickup</span>
-            </div>
-          )}
+          <div className="flex justify-between text-[13px]">
+            <span className="text-muted">
+              Bond
+              {bondAmount > 0 && <span className="text-muted text-[11px] ml-1">refundable</span>}
+            </span>
+            <span className="font-semibold text-[#1a1a2e]">
+              {bondAmount > 0 ? fmt(bondAmount) : "No bond"}
+            </span>
+          </div>
           <div className="border-t border-line pt-2 mt-2 flex justify-between">
             <span className="font-bold text-[15px] text-[#1a1a2e]">Total today</span>
             <span className="font-bold text-[18px] text-accent">{fmt(totalToday)}</span>
           </div>
+          <p className="text-[12px] text-[#1a1a2e]">
+            First week {fmt(weeklyRate)} + Bond {fmt(bondAmount)} = Total today {fmt(totalToday)}
+          </p>
           <p className="text-[11px] text-muted">
-            Then {fmt(weeklyRate)} auto-billed every week thereafter. Shows on
+            Then {fmt(weeklyRate)} auto-billed every week, starting 7 days from today. Shows on
             your statement as PAKOZ RENTAL.
           </p>
         </div>
@@ -2096,8 +2640,8 @@ function StripeSetupForm({
               ★ Direct debit — our preferred way to pay
             </p>
             <p className="text-[12px] text-[#085041] mt-0.5">
-              Your weekly rent comes straight out of your bank account, with a
-              bond of at least 1 week. You can still pay by card using the Card tab.
+              Today&apos;s total and your weekly rent come straight out of your bank
+              account. You can still pay by card using the Card tab.
             </p>
           </div>
         )}
@@ -2112,17 +2656,9 @@ function StripeSetupForm({
         />
       </div>
 
-      {becsNeedsBond && (
-        <div className="bg-[#fff8e1] border border-[#f0c040] rounded-[10px] p-3 mb-4">
-          <p className="text-[12px] text-[#7d5a00]">
-            Direct debit requires a refundable bond of at least 1 week. Go back
-            and choose a bond, or pay by card.
-          </p>
-        </div>
-      )}
 
-      {/* Proof of agreement: exact weekly amount and billing day, ticked and
-          signed with a typed name before any payment details are confirmed. */}
+      {/* The full agreement was signed at Step 4; this ticks the exact weekly
+          amount and billing day before any payment details are confirmed. */}
       <div className="border-2 border-line rounded-card p-4 mb-4">
         <label className="flex items-start gap-3 cursor-pointer">
           <input
@@ -2138,20 +2674,24 @@ function StripeSetupForm({
             </a>
           </span>
         </label>
-        <label
-          htmlFor="typedName"
-          className="block text-[11px] font-semibold text-muted uppercase tracking-wider mt-4 mb-1.5"
-        >
-          Type your full name to sign *
-        </label>
-        <input
-          id="typedName"
-          value={typedName}
-          onChange={(e) => setTypedName(e.target.value)}
-          autoComplete="name"
-          className={inp}
-          placeholder={`${form.firstName} ${form.lastName}`.trim() || "Full name"}
-        />
+        {signHere && (
+          <>
+            <label
+              htmlFor="typedName"
+              className="block text-[11px] font-semibold text-muted uppercase tracking-wider mt-4 mb-1.5"
+            >
+              Type your full name to sign *
+            </label>
+            <input
+              id="typedName"
+              value={typedName}
+              onChange={(e) => setTypedName(e.target.value)}
+              autoComplete="name"
+              className={inp}
+              placeholder={`${form.firstName} ${form.lastName}`.trim() || "Full name"}
+            />
+          </>
+        )}
       </div>
 
       {error && (
@@ -2172,7 +2712,7 @@ function StripeSetupForm({
         <button
           type="button"
           onClick={onBack}
-          disabled={processing}
+          disabled={processing || paid}
           className="flex-1 border-2 border-line text-muted rounded-btn h-12 font-semibold text-[14px] hover:border-brand-primary disabled:opacity-40 transition-all"
         >
           ← Back
@@ -2180,7 +2720,7 @@ function StripeSetupForm({
         <button
           type="button"
           onClick={handlePay}
-          disabled={processing || !stripe || !consent || becsNeedsBond}
+          disabled={processing || paid || !stripe || !consent}
           className="flex-[2] bg-brand-primary text-white rounded-btn h-12 font-semibold text-[15px] hover:bg-brand-hover disabled:bg-[#b0bec5] transition-all flex items-center justify-center gap-2"
         >
           {processing ? (
@@ -2195,4 +2735,35 @@ function StripeSetupForm({
       </div>
     </div>
   )
+}
+
+/** Plain-English message for a declined / failed card or bank payment. The
+ *  PaymentIntent stays open, so the renter can retry or switch to another card
+ *  or BECS on the same screen without starting over. */
+function friendlyPaymentError(e: { type?: string; code?: string; decline_code?: string; message?: string }): string {
+  const other = "try another card or pay by bank direct debit (BECS)"
+  if (e.type === "validation_error") return e.message || "Please check your payment details."
+  if (e.code === "payment_intent_authentication_failure") {
+    return `Your bank's security check (3D Secure) wasn't completed. Please try again, or ${other}.`
+  }
+  switch (e.decline_code || e.code) {
+    case "insufficient_funds":
+      return `Your card was declined: insufficient funds. Please top up or ${other}.`
+    case "expired_card":
+      return `Your card was declined: it has expired. Please ${other}.`
+    case "incorrect_cvc":
+      return "Your card was declined: the security code (CVC) is incorrect. Please check it and try again."
+    case "incorrect_number":
+      return "Your card number is incorrect. Please check it and try again."
+    case "lost_card":
+    case "stolen_card":
+    case "pickup_card":
+      return `Your card was declined by your bank. Please ${other}.`
+    case "card_velocity_exceeded":
+      return `Your card was declined: you've reached your card's limit. Please ${other}.`
+  }
+  if (e.code === "card_declined" || e.type === "card_error") {
+    return `Your card was declined by your bank. Please ${other}.`
+  }
+  return `${e.message || "The payment didn't go through."} Please try again, or ${other}.`
 }

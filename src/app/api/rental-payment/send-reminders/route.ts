@@ -129,7 +129,9 @@ async function sendStripeChargeReminders(): Promise<number> {
   for (const rental of await getStripeRentalsForReminder()) {
     try {
       const sub = await stripe.subscriptions.retrieve(rental.stripeSubscriptionId!)
-      if (sub.status !== "active" || sub.cancel_at_period_end) continue
+      // "trialing" = first week already paid at checkout; its first weekly
+      // charge is at trial end (= current_period_end) and needs a reminder too.
+      if ((sub.status !== "active" && sub.status !== "trialing") || sub.cancel_at_period_end) continue
       const nextCharge = sub.items.data[0]?.current_period_end
       if (!nextCharge || rental.reminderPeriodEnd === nextCharge) continue
       const msUntil = nextCharge * 1000 - Date.now()

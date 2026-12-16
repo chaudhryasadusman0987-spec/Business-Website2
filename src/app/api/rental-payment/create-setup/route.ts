@@ -1,135 +1,219 @@
 import { NextResponse } from "next/server"
 import {
+  attachCheckout,
   createPendingRental,
-  getNegotiations,
+  getRentalAgreement,
   getVehicle,
   newRentalId,
   purgeAbandonedApplications,
+  type RentalAgreement,
 } from "@/lib/db"
 import { validateEmail } from "@/lib/rental-validation"
-import { isBookable } from "@/lib/vehicles"
-import { stripeClient } from "@/lib/stripe-server"
-import {
-  RENTAL_TERMS_VERSION,
-  billingWeekday,
-  chargeConsentSentence,
-} from "@/lib/rental-terms"
+import { RENTAL_STATEMENT_SUFFIX, stripeClient } from "@/lib/stripe-server"
+import { RENTAL_INITIAL_PAYMENT, initialChargeCents } from "@/lib/rental-checkout"
+import { readyToPay } from "@/lib/rental-application"
+import { bondForBooking, priceBooking } from "@/lib/booking-pricing"
+import { verificationEnabled } from "@/lib/rental-flags"
+import { RENTAL_TERMS_VERSION, billingWeekday, chargeConsentSentence } from "@/lib/rental-terms"
 
 export const runtime = "nodejs"
 
-// Step 1 of the card / BECS checkout. Prices the rental from the database,
-// records the application as a pending rental, and creates a Stripe Customer
-// + SetupIntent. No money moves here — the licence upload and terms
-// acceptance attach to the pending rental next, and only then does
-// /api/rental-payment/start-subscription charge anything.
+// Payment step of the card / BECS booking. Creates (or reuses) the Stripe
+// Customer and one PaymentIntent for today's total: first week's rent + the
+// chosen bond. setup_future_usage "off_session" saves the card (or the BECS
+// mandate) on the customer, so next week's rent can be charged without asking
+// again. No subscription is created here.
+//
+// Two shapes, by RENTAL_VERIFICATION_ENABLED:
+//   off (default) — the original flow: the form details arrive here and the
+//     pending rental is created now; licence photos and the typed-name
+//     agreement attach to it next.
+//   on — { rentalId } of an application that has passed licence
+//     verification and been signed (Steps 1–4).
 export async function POST(req: Request) {
   try {
     const stripe = stripeClient()
-
     const body = await req.json()
-    const str = (k: string) => String(body[k] ?? "").trim()
-    const firstName = str("firstName")
-    const lastName = str("lastName")
-    const email = str("email")
-    if (!firstName || !lastName || !validateEmail(email).ok) {
-      return NextResponse.json({ error: "Missing name or email." }, { status: 400 })
-    }
 
-    // Price from the database, never from the browser. The only way below
-    // the listed rate is an offer the owner approved for this exact vehicle.
-    const vehicle = body.vehicleId ? await getVehicle(String(body.vehicleId)) : null
-    if (!vehicle) {
-      return NextResponse.json({ error: "Vehicle not found" }, { status: 400 })
-    }
-    if (!isBookable(vehicle)) {
-      return NextResponse.json({ error: "This car can't be booked yet." }, { status: 400 })
-    }
-    const listedWeeklyRate = vehicle.weeklyRate || 0
-    let weeklyRate = listedWeeklyRate
-    if (body.negotiationId) {
-      const [offer] = await getNegotiations(String(body.negotiationId))
-      if (offer?.status === "approved" && offer.vehicleId === vehicle.id && offer.approvedPrice) {
-        weeklyRate = Number(offer.approvedPrice)
+    let rental: RentalAgreement | null = null
+    let customerName: string, customerEmail: string, customerPhone: string
+    let vehicleId: string
+
+    if (verificationEnabled() && body.rentalId) {
+      rental = await getRentalAgreement(String(body.rentalId))
+      if (!rental || rental.status !== "pending_payment") {
+        return NextResponse.json({ error: "Application not found." }, { status: 404 })
       }
+      if (!readyToPay(rental)) {
+        return NextResponse.json(
+          { error: "Please verify your licence and sign the agreement before paying." },
+          { status: 400 },
+        )
+      }
+      ;({ customerName, customerEmail, customerPhone, vehicleId } = rental)
+    } else {
+      const str = (k: string) => String(body[k] ?? "").trim()
+      if (!str("firstName") || !str("lastName") || !validateEmail(str("email")).ok) {
+        return NextResponse.json({ error: "Missing name or email." }, { status: 400 })
+      }
+      customerName = `${str("firstName")} ${str("lastName")}`
+      customerEmail = validateEmail(str("email")).value
+      customerPhone = str("phone")
+      vehicleId = str("vehicleId")
     }
-    if (Math.round(weeklyRate * 100) < 50) {
-      return NextResponse.json(
-        { error: "Weekly rate not set yet — please contact us for pricing." },
-        { status: 400 },
-      )
-    }
-    const bondWeeks = Math.max(0, Math.min(2, Number(body.bondWeeks) || 0))
-    const bondAmount = weeklyRate * bondWeeks
 
-    // Direct debit is the preferred payment method for every customer, once
-    // BECS is live on the Stripe account (requesting it otherwise fails the
-    // SetupIntent outright). It is listed first; card stays as the fallback.
-    // BECS disputes cannot be contested, so start-subscription still insists
-    // on at least one week's bond for a direct debit rental.
+    const vehicle = vehicleId ? await getVehicle(vehicleId) : null
+    if (!vehicle) return NextResponse.json({ error: "Vehicle not found" }, { status: 400 })
+
+    // Weekly rate: the signed application's (verification mode), else priced
+    // now from the database / approved offer / booking link.
+    let weeklyRate: number
+    let listedWeeklyRate: number
+    let link = null
+    if (rental) {
+      weeklyRate = rental.agreedWeeklyRate
+      listedWeeklyRate = rental.listedWeeklyRate
+      if (body.bookingToken) {
+        const p = await priceBooking(vehicle, { bookingToken: body.bookingToken })
+        if (p.ok) link = p.link
+      }
+    } else {
+      const p = await priceBooking(vehicle, { bookingToken: body.bookingToken, negotiationId: body.negotiationId })
+      if (!p.ok) return NextResponse.json({ error: p.error }, { status: 400 })
+      weeklyRate = p.weekly
+      listedWeeklyRate = p.listed
+      link = p.link
+    }
+
+    // Bond: card and direct debit follow exactly the same rules.
+    const bond = bondForBooking(vehicle, link, body.bondOption, body.bondCustomAmount)
+    if (!bond.ok) return NextResponse.json({ error: bond.error }, { status: 400 })
+    const bondAmount = bond.amount
+    const amountCents = initialChargeCents(weeklyRate, bondAmount)
+
+    // Direct debit is offered once BECS is live on the Stripe account
+    // (requesting it otherwise fails the PaymentIntent outright).
     const becsAllowed = process.env.STRIPE_BECS_ENABLED === "true"
     const paymentMethodTypes = becsAllowed ? ["au_becs_debit", "card"] : ["card"]
 
-    const customer = await stripe.customers.create({
-      name: `${firstName} ${lastName}`,
-      email,
-      phone: str("phone") || undefined,
-    })
+    // Coming back to change the bond: drop the unpaid PaymentIntent, keep the customer.
+    if (rental?.paymentIntentId) {
+      const old = await stripe.paymentIntents.retrieve(rental.paymentIntentId)
+      if (old.status === "succeeded" || old.status === "processing") {
+        return NextResponse.json({ error: "This booking is already paid." }, { status: 409 })
+      }
+      await stripe.paymentIntents.cancel(old.id).catch(() => {})
+    }
 
-    const rentalId = newRentalId()
-    const setupIntent = await stripe.setupIntents.create({
-      customer: customer.id,
+    const rentalId = rental?.id ?? newRentalId()
+    let customerId = rental?.stripeCustomerId || ""
+    if (!customerId) {
+      // Test-mode only: each test customer gets its own Stripe test clock.
+      // Needs RENTAL_TEST_CLOCKS=true AND a test secret key; never with live keys.
+      const testClock =
+        process.env.RENTAL_TEST_CLOCKS === "true" &&
+        (process.env.STRIPE_SECRET_KEY || "").startsWith("sk_test_")
+          ? await stripe.testHelpers.testClocks.create({
+              frozen_time: Math.floor(Date.now() / 1000),
+              name: `rental ${customerName}`.slice(0, 60),
+            })
+          : null
+      const customer = await stripe.customers.create({
+        name: customerName,
+        email: customerEmail,
+        phone: customerPhone || undefined,
+        metadata: { rentalId },
+        ...(testClock ? { test_clock: testClock.id } : {}),
+      })
+      customerId = customer.id
+    }
+
+    const label = `${vehicle.name} (${vehicle.rego})`
+    const paymentIntent = await stripe.paymentIntents.create({
+      amount: amountCents,
+      currency: "aud",
+      customer: customerId,
       payment_method_types: paymentMethodTypes,
-      usage: "off_session",
-      // Every card goes through the bank's 3D Secure check, so the customer
-      // confirms in their banking app. An authenticated setup shifts fraud
-      // chargeback liability to the issuer and authorises the weekly
-      // off-session charges that follow. Deliberately NOT set on the
-      // subscription itself: forcing 3DS on each renewal would make every
-      // weekly charge wait for a customer who isn't there to approve it.
+      // Saves the card / BECS mandate on the customer for next week's rent.
+      setup_future_usage: "off_session",
+      // The bank's 3D Secure check runs here, on-session, while the renter is
+      // at the screen — the PaymentElement shows it.
       payment_method_options: { card: { request_three_d_secure: "any" } },
-      metadata: { rentalId },
+      statement_descriptor_suffix: RENTAL_STATEMENT_SUFFIX,
+      receipt_email: customerEmail,
+      description: `Pak Oz Rentals — ${label} — first week` + (bondAmount > 0 ? ` + $${bondAmount} bond` : ``),
+      metadata: {
+        paymentType: RENTAL_INITIAL_PAYMENT,
+        rentalId,
+        vehicleId: vehicle.id,
+        vehicleName: vehicle.name,
+        vehicleRego: vehicle.rego,
+        weeklyRent: String(weeklyRate),
+        bondOption: bond.option,
+        bondAmount: String(bondAmount),
+        totalCharged: String(amountCents / 100),
+        ...(link ? { bookingLink: "yes" } : {}),
+      },
     })
 
-    await createPendingRental({
-      id: rentalId,
-      vehicleId: vehicle.id,
-      vehicleName: vehicle.name,
-      vehicleRego: vehicle.rego,
-      customerName: `${firstName} ${lastName}`,
-      customerEmail: email,
-      customerPhone: str("phone"),
-      listedWeeklyRate: listedWeeklyRate || weeklyRate,
-      agreedWeeklyRate: weeklyRate,
-      bondWeeks,
-      bondAmount,
-      paymentMethod: "",
-      stripeCustomerId: customer.id,
-      stripeSubscriptionId: "",
-      stripePaymentMethodId: "",
-      customerAddress: str("address"),
-      licenceNumber: str("licenceNumber"),
-      licenceState: str("licenceState"),
-      setupIntentId: setupIntent.id,
-    })
+    if (rental) {
+      await attachCheckout(rental.id, {
+        stripeCustomerId: customerId,
+        paymentIntentId: paymentIntent.id,
+        bondOption: bond.option,
+        bondAmount,
+        recommendedBond: bond.recommended,
+        listedWeeklyRate,
+        agreedWeeklyRate: weeklyRate,
+      })
+    } else {
+      const str = (k: string) => String(body[k] ?? "").trim()
+      await createPendingRental({
+        id: rentalId,
+        vehicleId: vehicle.id,
+        vehicleName: vehicle.name,
+        vehicleRego: vehicle.rego,
+        customerName,
+        customerEmail,
+        customerPhone,
+        listedWeeklyRate,
+        agreedWeeklyRate: weeklyRate,
+        bondWeeks: 0,
+        bondAmount,
+        bondOption: bond.option,
+        recommendedBond: bond.recommended,
+        paymentIntentId: paymentIntent.id,
+        paymentMethod: "",
+        stripeCustomerId: customerId,
+        stripeSubscriptionId: "",
+        stripePaymentMethodId: "",
+        customerAddress: str("address"),
+        licenceNumber: str("licenceNumber"),
+        licenceState: str("licenceState"),
+        setupIntentId: "",
+      })
+    }
 
     purgeAbandonedApplications().catch((e) => console.error("Purge abandoned applications:", e))
 
     const weekday = billingWeekday()
     return NextResponse.json({
-      clientSecret: setupIntent.client_secret,
-      setupIntentId: setupIntent.id,
+      clientSecret: paymentIntent.client_secret,
+      paymentIntentId: paymentIntent.id,
       rentalId,
       becsAllowed,
       weeklyRate,
-      bondWeeks,
+      bondOption: bond.option,
       bondAmount,
+      recommendedBond: bond.recommended,
+      totalToday: amountCents / 100,
       weekday,
       consentSentence: chargeConsentSentence(weeklyRate, weekday),
       termsVersion: RENTAL_TERMS_VERSION,
     })
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unknown error"
-    console.error("SetupIntent error:", message)
-    return NextResponse.json({ error: message }, { status: 500 })
+    console.error("Checkout PaymentIntent error:", message)
+    return NextResponse.json({ error: "Could not start the payment. Please try again or call us." }, { status: 500 })
   }
 }

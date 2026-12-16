@@ -154,6 +154,83 @@ export function validateDob(raw: string): FieldResult {
   return ok(input)
 }
 
+/* ──────────────── Card / BECS booking (identity-checked) ──────────────── */
+
+/** Whole years between a YYYY-MM-DD date and `on` (both read as calendar dates). */
+export function ageOn(dob: string, on: Date = new Date()): number {
+  const [y, m, d] = dob.split("-").map(Number)
+  let age = on.getFullYear() - y
+  if (on.getMonth() + 1 < m || (on.getMonth() + 1 === m && on.getDate() < d)) age--
+  return age
+}
+
+/** Strict YYYY-MM-DD that is a real calendar date. */
+function isIsoDate(v: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false
+  const [y, m, d] = v.split("-").map(Number)
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+}
+
+/** Today's date in Brisbane as YYYY-MM-DD. */
+export function brisbaneToday(at: Date = new Date()): string {
+  return at.toLocaleDateString("en-CA", { timeZone: "Australia/Brisbane" })
+}
+
+/** Rental drivers must be 21–75 (rental terms). */
+export function validateRentalDob(raw: string): FieldResult {
+  const input = raw.trim()
+  if (!input) return bad("Required", input)
+  if (!isIsoDate(input)) return bad("Enter a valid date", input)
+  const age = ageOn(input, new Date(brisbaneToday() + "T12:00:00"))
+  if (age < 21) return bad("Drivers must be at least 21", input)
+  if (age > 75) return bad("Drivers must be 75 or under", input)
+  return ok(input)
+}
+
+/** Licence expiry: a real date, today or later, and not absurdly far out. */
+export function validateLicenceExpiry(raw: string): FieldResult {
+  const input = raw.trim()
+  if (!input) return bad("Required", input)
+  if (!isIsoDate(input)) return bad("Enter a valid date", input)
+  if (input < brisbaneToday()) return bad("This licence has expired", input)
+  if (Number(input.slice(0, 4)) > new Date().getFullYear() + 15) return bad("Please check the year", input)
+  return ok(input)
+}
+
+/** Licence number with spaces/dashes removed, upper-cased — the form we compare. */
+export function normaliseLicence(raw: string): string {
+  return raw.replace(/[\s-]/g, "").toUpperCase()
+}
+
+/**
+ * Obvious made-up licence numbers: one repeated character (11111111), a
+ * repeated 2-character block (12121212), or a run of sequential digits up or
+ * down (12345678, 87654321, 34567890). Real numbers can contain short runs,
+ * so only a whole-number pattern counts.
+ */
+export function licenceLooksFake(raw: string): boolean {
+  const v = normaliseLicence(raw)
+  if (v.length < 4) return false
+  if (/^(.)\1+$/.test(v)) return true
+  if (/^(..)\1+.?$/.test(v)) return true
+  if (/^\d+$/.test(v)) {
+    const d = v.split("").map(Number)
+    const up = d.every((x, i) => i === 0 || x === (d[i - 1] + 1) % 10)
+    const down = d.every((x, i) => i === 0 || x === (d[i - 1] + 9) % 10)
+    if (up || down) return true
+  }
+  return false
+}
+
+/** Per-state format + fake-pattern check, for the identity-checked booking. */
+export function validateRentalLicence(raw: string, stateCode: string): FieldResult {
+  const r = validateLicence(raw, stateCode)
+  if (!r.ok) return r
+  if (licenceLooksFake(r.value)) return bad("That doesn't look like a real licence number", raw.trim())
+  return r
+}
+
 /* ──────────────────────── Plain text ──────────────────────── */
 
 export function validateRequired(raw: string, label: string, min = 2): FieldResult {
