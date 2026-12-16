@@ -91,7 +91,9 @@ export async function finishRentalPayment(
   // trial_end against its own clock, which is a test clock in test runs.)
   const charge = typeof pi.latest_charge === "string" ? null : pi.latest_charge
   const paidAt = charge?.created ?? pi.created
-  const trialEnd = paidAt + WEEK
+  // Stripe rejects a trial_end in the past (a BECS debit that took over a
+  // week to clear) — then the first weekly charge is an hour from now.
+  const trialEnd = Math.max(paidAt + WEEK, Math.floor(Date.now() / 1000) + 3600)
   const label = `${rental.vehicleName} (${rental.vehicleRego})`
   const metadata = {
     rentalId: rental.id,
@@ -109,7 +111,26 @@ export async function finishRentalPayment(
     invoice_settings: { default_payment_method: pm.id },
   })
   const billing = weeklyBillingEnabled()
-  const subscription = billing ? await startWeeklySubscription(rental, pm) : null
+  // The renter has paid: a Stripe error setting up next week's billing must
+  // never stop the booking from activating. Email us to set it up instead.
+  let subscription: Stripe.Subscription | null = null
+  if (billing) {
+    try {
+      subscription = await startWeeklySubscription(rental, pm)
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e)
+      console.error("Weekly subscription create failed:", rental.id, reason)
+      await sendEmail(
+        SITE_EMAIL,
+        `⚠️ Weekly billing NOT set up — ${rental.vehicleName} (${rental.vehicleRego}) — ${rental.customerName}`,
+        `<p>The first payment succeeded and the booking is active, but Stripe refused to create the weekly subscription.</p>
+<p><b>Renter:</b> ${esc(rental.customerName)} · ${esc(rental.customerPhone)} · ${esc(rental.customerEmail)}<br>
+<b>Weekly rent:</b> $${rental.agreedWeeklyRate}<br><b>Stripe customer:</b> ${esc(rental.stripeCustomerId ?? "")}<br>
+<b>Error:</b> ${esc(reason)}</p>
+<p>The card / bank mandate is saved on the customer — set up the weekly charge in Stripe. <a href="${adminLink(rental.id)}">Open in /rental-admin</a></p>`,
+      ).catch((err) => console.error("Billing-failure email:", err))
+    }
+  }
   async function startWeeklySubscription(rental: RentalAgreement, pm: Stripe.PaymentMethod) {
   const price = await withIdempotencyRetry(() =>
     stripe.prices.create(
@@ -169,7 +190,7 @@ export async function finishRentalPayment(
       nameCheck,
       threeDs: threeDs?.result ?? null,
       subscriptionId: subscription?.id,
-      weeklyBilling: billing,
+      weeklyBilling: !!subscription,
     })
     try {
       await appendLead({
@@ -229,7 +250,7 @@ export async function notifyDeclined(pi: Stripe.PaymentIntent): Promise<void> {
         `${table([
           ["Renter", `${name}${rental ? ` · ${rental.customerPhone} · ${rental.customerEmail}` : ""}`],
           ["Car", car],
-          ["Amount", `${(pi.amount / 100).toFixed(2)} AUD`],
+          ["Amount", `$${(pi.amount / 100).toFixed(2)} AUD`],
           ["Method", method],
           ["Reason", declineReason(pi)],
           ["Stripe payment", pi.id],
