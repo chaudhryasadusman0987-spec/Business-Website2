@@ -3,6 +3,7 @@ import {
   attachCheckout,
   createPendingRental,
   getRentalAgreement,
+  getRentalsForLinks,
   getVehicle,
   newRentalId,
   purgeAbandonedApplications,
@@ -10,10 +11,12 @@ import {
 } from "@/lib/db"
 import { validateEmail } from "@/lib/rental-validation"
 import { RENTAL_STATEMENT_SUFFIX, stripeClient } from "@/lib/stripe-server"
-import { RENTAL_INITIAL_PAYMENT, initialChargeCents } from "@/lib/rental-checkout"
+import { RENTAL_INITIAL_PAYMENT, closeUnpaidCheckouts, initialChargeCents } from "@/lib/rental-checkout"
 import { readyToPay } from "@/lib/rental-application"
 import { bondForBooking, priceBooking } from "@/lib/booking-pricing"
 import { verificationEnabled } from "@/lib/rental-flags"
+import { isBookable } from "@/lib/vehicles"
+import { runAfter } from "@/lib/run-after"
 import { RENTAL_TERMS_VERSION, billingWeekday, chargeConsentSentence } from "@/lib/rental-terms"
 
 export const runtime = "nodejs"
@@ -39,8 +42,9 @@ export async function POST(req: Request) {
     let customerName: string, customerEmail: string, customerPhone: string
     let vehicleId: string
 
-    if (verificationEnabled() && body.rentalId) {
-      rental = await getRentalAgreement(String(body.rentalId))
+    if (verificationEnabled()) {
+      // No application, no payment: never fall back to the unverified flow.
+      rental = body.rentalId ? await getRentalAgreement(String(body.rentalId)) : null
       if (!rental || rental.status !== "pending_payment") {
         return NextResponse.json({ error: "Application not found." }, { status: 404 })
       }
@@ -73,9 +77,16 @@ export async function POST(req: Request) {
     if (rental) {
       weeklyRate = rental.agreedWeeklyRate
       listedWeeklyRate = rental.listedWeeklyRate
-      if (body.bookingToken) {
-        const p = await priceBooking(vehicle, { bookingToken: body.bookingToken })
-        if (p.ok) link = p.link
+      // The link is read from the saved booking, not the request: leaving the
+      // token out must not unlock a bond the admin fixed.
+      if (rental.bookingToken) {
+        const p = await priceBooking(vehicle, { bookingToken: rental.bookingToken })
+        if (!p.ok) return NextResponse.json({ error: p.error }, { status: 409 })
+        link = p.link
+      }
+      // A saved application can be days old — the car may be gone by now.
+      if (!link && !isBookable(vehicle)) {
+        return NextResponse.json({ error: "Sorry, this car is no longer available. Please call us." }, { status: 409 })
       }
     } else {
       const p = await priceBooking(vehicle, { bookingToken: body.bookingToken, negotiationId: body.negotiationId })
@@ -103,6 +114,17 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: "This booking is already paid." }, { status: 409 })
       }
       await stripe.paymentIntents.cancel(old.id).catch(() => {})
+    }
+
+    // Same link opened on a second phone, or gone back to change something:
+    // close any other unpaid checkout from it.
+    if (link) {
+      const others = (await getRentalsForLinks([link.token]))
+        .filter((r) => r.id !== rental?.id && r.status === "pending_payment" && r.paymentIntentId)
+        .map((r) => r.paymentIntentId!)
+      if (await closeUnpaidCheckouts(stripe, others)) {
+        return NextResponse.json({ error: "This booking is already paid." }, { status: 409 })
+      }
     }
 
     const rentalId = rental?.id ?? newRentalId()
@@ -157,7 +179,7 @@ export async function POST(req: Request) {
     })
 
     if (rental) {
-      await attachCheckout(rental.id, {
+      const attached = await attachCheckout(rental.id, {
         stripeCustomerId: customerId,
         paymentIntentId: paymentIntent.id,
         bondOption: bond.option,
@@ -166,6 +188,10 @@ export async function POST(req: Request) {
         listedWeeklyRate,
         agreedWeeklyRate: weeklyRate,
       })
+      if (!attached) {
+        await stripe.paymentIntents.cancel(paymentIntent.id).catch(() => {})
+        return NextResponse.json({ error: "Your details changed. Please sign the agreement again." }, { status: 409 })
+      }
     } else {
       const str = (k: string) => String(body[k] ?? "").trim()
       await createPendingRental({
@@ -191,10 +217,17 @@ export async function POST(req: Request) {
         licenceNumber: str("licenceNumber"),
         licenceState: str("licenceState"),
         setupIntentId: "",
+        bookingToken: link?.token ?? null,
       })
     }
 
-    purgeAbandonedApplications().catch((e) => console.error("Purge abandoned applications:", e))
+    runAfter("Purge abandoned applications", () =>
+      purgeAbandonedApplications(async (r) => {
+        if (!r.stripeCustomerId) return true
+        const pis = await stripe.paymentIntents.list({ customer: r.stripeCustomerId, limit: 100 })
+        return !pis.data.some((p) => p.status === "succeeded" || p.status === "processing")
+      }),
+    )
 
     const weekday = billingWeekday()
     return NextResponse.json({

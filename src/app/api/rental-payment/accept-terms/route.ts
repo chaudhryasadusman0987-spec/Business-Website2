@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server"
 import { getRentalAgreement, getVehicle, recordTermsAcceptance } from "@/lib/db"
 import { requestIp } from "@/lib/stripe-server"
+import { verificationEnabled } from "@/lib/rental-flags"
 import { RENTAL_TERMS_VERSION, billingWeekday, fullTermsText } from "@/lib/rental-terms"
 
 export const runtime = "nodejs"
@@ -10,6 +11,8 @@ export const runtime = "nodejs"
 // from the server-side price — not taken from the browser — together with the
 // time, IP address, user agent and the full name the customer typed.
 export async function POST(req: Request) {
+  // Verification flow: the full signed agreement is the record — never replace it.
+  if (verificationEnabled()) return NextResponse.json({ error: "Not found" }, { status: 404 })
   try {
     const { rentalId, typedName, agreed, termsVersion } = await req.json()
 

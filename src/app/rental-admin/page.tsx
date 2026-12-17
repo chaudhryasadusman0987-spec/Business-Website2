@@ -17,10 +17,12 @@ import {
   Calendar,
   TrendingUp,
   FileSignature,
+  Link2,
   ShieldAlert,
 } from "lucide-react"
 import { SITE_FULL } from "@/data/site"
 import VehiclesDbTab from "@/components/dashboard/VehiclesDbTab"
+import BookingLinksTab from "@/components/dashboard/BookingLinksTab"
 import OffersDbTab from "@/components/dashboard/OffersDbTab"
 import ActiveRentalsDbTab from "@/components/dashboard/ActiveRentalsDbTab"
 import AgreementsTab from "@/components/dashboard/AgreementsTab"
@@ -169,6 +171,7 @@ export default function RentalAdminPage() {
     { id: "overview", label: "Overview", Icon: LayoutDashboard },
     { id: "vehicles", label: "Vehicles", Icon: Car },
     { id: "active", label: "Active Rentals", Icon: Users },
+    { id: "links", label: "Booking Links", Icon: Link2 },
     { id: "offers", label: "Price Offers", Icon: DollarSign },
     { id: "agreements", label: "Agreements", Icon: FileSignature },
     { id: "disputes", label: "Disputes", Icon: ShieldAlert },
@@ -216,6 +219,7 @@ export default function RentalAdminPage() {
         {tab === "overview" && <OverviewTab />}
         {tab === "vehicles" && <VehiclesDbTab />}
         {tab === "active" && <ActiveRentalsDbTab />}
+        {tab === "links" && <BookingLinksTab />}
         {tab === "offers" && <OffersDbTab />}
         {tab === "agreements" && <AgreementsTab />}
         {tab === "disputes" && <DisputesTab />}

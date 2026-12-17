@@ -13,7 +13,8 @@ import {
 import { EXCESS_CHARGE_TERM, DEFAULT_INSURANCE_EXCESS } from "@/lib/insurance-excess"
 import { licenceStateName } from "@/lib/rental-validation"
 import { RENTAL_TERMS_VERSION } from "@/lib/rental-terms"
-import type { RentalAgreement } from "@/lib/db"
+import { getBookingLink, getVehicle, type RentalAgreement } from "@/lib/db"
+import { recommendedBond } from "@/lib/vehicles"
 
 // The rental agreement the renter reads and signs in Step 4 of the card /
 // BECS booking. One plain-text document: shown in the scroll box, hashed
@@ -31,7 +32,7 @@ function fmtDate(iso: string | null): string {
 
 export function buildAgreementText(
   r: RentalAgreement,
-  v: { recommendedBond: number; insuranceExcess?: number | null },
+  v: { recommendedBond: number; insuranceExcess?: number | null; fixedBond?: number | null },
 ): string {
   const excess = v.insuranceExcess || DEFAULT_INSURANCE_EXCESS
   const rec = Math.max(0, Math.floor(v.recommendedBond || 0))
@@ -59,7 +60,10 @@ export function buildAgreementText(
     `Weekly rent: ${money(r.agreedWeeklyRate)}, paid weekly in advance. The first week is paid today. ` +
       `After that, ${money(r.agreedWeeklyRate)} is charged automatically to the card or bank account I pay with, ` +
       "every 7 days from the first payment, until the vehicle is returned and the rental is closed.",
-    rec > 0
+    v.fixedBond != null && v.fixedBond > 0
+      ? `Security bond: ${money(v.fixedBond)}, as agreed with the Owner, paid with the first week. ` +
+        "The bond is refundable at the end of the rental, less any amounts owing under this agreement."
+      : v.fixedBond == null && rec > 0
       ? `Security bond: I choose the bond at payment — no bond, or any whole-dollar amount up to the recommended ${money(rec)}. ` +
         "The amount I pay is shown on my receipt. The Owner may agree a weekly bond instalment with me. " +
         "The bond is refundable at the end of the rental, less any amounts owing under this agreement."
@@ -109,6 +113,19 @@ export function buildAgreementText(
     "Insurance covers Queensland only unless otherwise agreed in writing. The parties choose the addresses above as the addresses at which legal proceedings may be instituted.",
     "By typing my full name and signing below, I confirm I have read this whole agreement and agree to it, including the automatic weekly charges.",
   ].join("\n")
+}
+
+/** The agreement for this application now: the car's current bond and excess, or the booking link's agreed bond. */
+export async function agreementTextFor(r: RentalAgreement): Promise<string> {
+  const [vehicle, link] = await Promise.all([
+    getVehicle(r.vehicleId),
+    r.bookingToken ? getBookingLink(r.bookingToken) : null,
+  ])
+  return buildAgreementText(r, {
+    recommendedBond: vehicle ? recommendedBond(vehicle) : 0,
+    insuranceExcess: vehicle?.insuranceExcess,
+    fixedBond: link?.bondMode === "fixed" ? Math.max(0, link.bondFixed ?? 0) : null,
+  })
 }
 
 export function agreementHash(text: string): string {

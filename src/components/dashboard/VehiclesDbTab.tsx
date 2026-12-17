@@ -293,7 +293,7 @@ export default function VehiclesDbTab() {
                   </p>
                 </div>
                 <div className="flex items-center gap-2 flex-shrink-0">
-                  <BookingLinkButton vehicle={row} />
+                  <BookingLinkButton vehicleId={row.id} />
                   <button
                     onClick={() => saveRow(row)}
                     disabled={!dirty[row.id] && savedId !== row.id}

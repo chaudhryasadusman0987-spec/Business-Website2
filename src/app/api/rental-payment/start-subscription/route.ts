@@ -3,6 +3,7 @@ import { stripeClient } from "@/lib/stripe-server"
 import { finishRentalPayment } from "@/lib/rental-checkout"
 
 export const runtime = "nodejs"
+export const maxDuration = 60
 
 // Step 3 of the card / BECS checkout, called by the browser straight after
 // the PaymentElement confirmed today's payment (first week + bond). It only

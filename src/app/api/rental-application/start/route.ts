@@ -8,8 +8,9 @@ import {
   updateApplicationDetails,
 } from "@/lib/db"
 import { stripeClient } from "@/lib/stripe-server"
+import { linkProblem } from "@/lib/booking-links-server"
 import { applicationView, validateDetails } from "@/lib/rental-application"
-import { evaluateIdentity } from "@/lib/rental-identity"
+import { evaluateIdentity, identityPassed } from "@/lib/rental-identity"
 
 import { verificationEnabled } from "@/lib/rental-flags"
 
@@ -43,15 +44,40 @@ export async function POST(req: Request) {
       if (!existing || existing.status !== "pending_payment") {
         return NextResponse.json({ error: "This application can no longer be changed." }, { status: 409 })
       }
-      if (!(await updateApplicationDetails(existing.id, details))) {
-        return NextResponse.json({ error: "This application can no longer be changed." }, { status: 409 })
+    const closed = await linkProblem(existing)
+    if (closed) return NextResponse.json({ error: closed }, { status: 409 })
+      // Pressing Next again with nothing changed keeps the signature.
+      const same =
+        !!existing.dob && (Object.keys(details) as (keyof typeof details)[]).every((k) => existing[k] === details[k])
+      if (!same) {
+        // Already reached payment? Close that unpaid payment first, so it
+        // can't be paid against an agreement that no longer applies.
+        if (existing.paymentIntentId) {
+          try {
+            await stripeClient().paymentIntents.cancel(existing.paymentIntentId)
+          } catch (e) {
+            const pi = await stripeClient().paymentIntents.retrieve(existing.paymentIntentId)
+            if (pi.status === "succeeded" || pi.status === "processing") {
+              return NextResponse.json({ error: "This booking is already paid." }, { status: 409 })
+            }
+            if (pi.status !== "canceled") throw e
+          }
+        }
+        if (!(await updateApplicationDetails(existing.id, details, existing.paymentIntentId ?? ""))) {
+          return NextResponse.json({ error: "This application can no longer be changed." }, { status: 409 })
+        }
       }
       let r = (await getRentalAgreement(existing.id))!
       // Already scanned? Re-compare the corrected details with that scan.
       let message: string | null = null
-      if (r.identitySessionId && r.identityStatus !== "pending") {
-        message = (await evaluateIdentity(stripeClient(), r)).message
-        r = (await getRentalAgreement(existing.id))!
+      if (r.identitySessionId && !identityPassed(r.identityStatus)) {
+        try {
+          message = await evaluateIdentity(stripeClient(), r)
+          r = (await getRentalAgreement(existing.id))!
+        } catch (e) {
+          // Details are saved; the Licence step re-checks them.
+          console.error("Identity re-check:", e)
+        }
       }
       return NextResponse.json(applicationView(r, message))
     }
@@ -72,6 +98,7 @@ export async function POST(req: Request) {
       vehicleRego: vehicle.rego,
       listedWeeklyRate: listed || weekly,
       agreedWeeklyRate: weekly,
+      bookingToken: price.link?.token ?? null,
       ...details,
     })
     return NextResponse.json(applicationView((await getRentalAgreement(id))!))

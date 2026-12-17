@@ -5,6 +5,7 @@ import {
   getRentalEvidence,
   listRentalFiles,
 } from "@/lib/db"
+import { applicationSteps } from "@/lib/rental-application"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -20,7 +21,7 @@ export async function GET(_req: Request, { params }: { params: { id: string } })
       getRentalEvidence(params.id),
       getRentalEmailLog(params.id),
     ])
-    return NextResponse.json({ agreement, files, evidence, emails })
+    return NextResponse.json({ agreement, steps: agreement.dob ? applicationSteps(agreement) : null, files, evidence, emails })
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unknown error"
     return NextResponse.json({ error: message }, { status: 500 })

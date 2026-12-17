@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server"
 import { getRentalAgreements, getTrustedRenters } from "@/lib/db"
+import { applicationSteps } from "@/lib/rental-application"
 
 export const runtime = "nodejs"
 
@@ -15,6 +16,7 @@ export async function GET(req: Request) {
     return NextResponse.json({
       agreements: agreements.map((a) => ({
         ...a,
+        steps: a.dob ? applicationSteps(a) : null,
         trusted: trustedEmails.has(a.customerEmail.trim().toLowerCase()),
       })),
     })

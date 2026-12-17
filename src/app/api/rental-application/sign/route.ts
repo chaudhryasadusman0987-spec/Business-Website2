@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server"
-import { getRentalAgreement, getVehicle, insertRentalFile, recordSignature } from "@/lib/db"
+import { getRentalAgreement, insertRentalFile, recordSignature } from "@/lib/db"
 import { readyToSign } from "@/lib/rental-application"
-import { recommendedBond } from "@/lib/vehicles"
-import { agreementHash, buildAgreementText, signedAgreementPdf } from "@/lib/rental-agreement"
+import { agreementHash, agreementTextFor, signedAgreementPdf } from "@/lib/rental-agreement"
 import { RENTAL_TERMS_VERSION } from "@/lib/rental-terms"
 import { requestIp } from "@/lib/stripe-server"
 import { compareNames } from "@/lib/rental-name-check"
@@ -11,6 +10,7 @@ import { sendRentalEmail } from "@/lib/rental-mail"
 import { escapeHtml as esc } from "@/lib/html"
 import { SITE_EMAIL, SITE_PHONE } from "@/data/site"
 import { adminLink } from "@/lib/rental-checkout"
+import { linkProblem } from "@/lib/booking-links-server"
 
 import { verificationEnabled } from "@/lib/rental-flags"
 
@@ -30,6 +30,8 @@ export async function POST(req: Request) {
     if (!readyToSign(r)) {
       return NextResponse.json({ error: "Please verify your licence first." }, { status: 400 })
     }
+    const closed = await linkProblem(r)
+    if (closed) return NextResponse.json({ error: closed }, { status: 409 })
     if (agreed !== true || scrolledToEnd !== true) {
       return NextResponse.json({ error: "Please read to the end and tick the box to agree." }, { status: 400 })
     }
@@ -44,11 +46,7 @@ export async function POST(req: Request) {
       )
     }
 
-    const vehicle = await getVehicle(r.vehicleId)
-    const text = buildAgreementText(r, {
-      recommendedBond: vehicle ? recommendedBond(vehicle) : 0,
-      insuranceExcess: vehicle?.insuranceExcess,
-    })
+    const text = await agreementTextFor(r)
     const h = agreementHash(text)
     if (hash !== h) {
       return NextResponse.json(
@@ -56,10 +54,14 @@ export async function POST(req: Request) {
         { status: 409 },
       )
     }
+    // Came back and signed the same text again: keep the first signature.
+    if (r.termsAcceptedAt && r.agreementHash === h) {
+      return NextResponse.json({ success: true, signedAt: r.termsAcceptedAt })
+    }
     const ip = requestIp(req)
     const userAgent = (req.headers.get("user-agent") || "").slice(0, 500)
-    if (!(await recordSignature(r.id, { version: RENTAL_TERMS_VERSION, text, hash: h, typedName: name.slice(0, 120), ip, userAgent }))) {
-      return NextResponse.json({ error: "Application not found." }, { status: 404 })
+    if (!(await recordSignature(r, { version: RENTAL_TERMS_VERSION, text, hash: h, typedName: name.slice(0, 120), ip, userAgent }))) {
+      return NextResponse.json({ error: "Your details changed. Please read the agreement again and sign." }, { status: 409 })
     }
     const signed = (await getRentalAgreement(r.id))!
 

@@ -29,11 +29,33 @@ import {
   finishRentalPayment,
   notifyDeclined,
 } from "@/lib/rental-checkout"
-import { handleInvoiceFailed, handleInvoicePaid } from "@/lib/rental-billing"
+import { handleInvoiceFailed, handleInvoicePaid, handleSubscriptionChange } from "@/lib/rental-billing"
+import { runAfter } from "@/lib/run-after"
 import { evaluateIdentity } from "@/lib/rental-identity"
 import { verificationEnabled } from "@/lib/rental-flags"
 
 export const runtime = "nodejs"
+// Covers the emails sent after the 200 (see runAfter).
+export const maxDuration = 60
+
+/** Everything else Stripe might send is acknowledged and ignored. */
+function isHandled(type: string): boolean {
+  return (
+    [
+      "payment_intent.succeeded",
+      "payment_intent.processing",
+      "payment_intent.payment_failed",
+      "charge.succeeded",
+      "invoice.paid",
+      "invoice.payment_failed",
+    ].includes(type) ||
+    ["charge.dispute.", "customer.subscription.", "identity.verification_session."].some((p) => type.startsWith(p))
+  )
+}
+
+// How it answers Stripe: 400 = bad signature. 200 = recorded, or not for us.
+// 500 = the database or Stripe failed, so Stripe should send it again (every
+// handler is safe to repeat). Records are saved before the 200; emails go after.
 
 export async function POST(req: Request) {
   // Constructed per-request rather than at module scope: Next.js evaluates
@@ -43,6 +65,13 @@ export async function POST(req: Request) {
     apiVersion: "2026-07-29.dahlia",
   })
 
+  // An empty secret would still "verify" — against a signature anyone can make.
+  const secret = (process.env.STRIPE_WEBHOOK_SECRET || "").trim()
+  if (!secret) {
+    console.error("STRIPE_WEBHOOK_SECRET is not set")
+    return NextResponse.json({ error: "Webhook not configured" }, { status: 500 })
+  }
+
   const body = await req.text()
   const sig = req.headers.get("stripe-signature") || ""
 
@@ -51,12 +80,26 @@ export async function POST(req: Request) {
     event = stripe.webhooks.constructEvent(
       body,
       sig,
-      process.env.STRIPE_WEBHOOK_SECRET || ""
+      secret
     )
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unknown error"
     console.error("Webhook sig failed:", message)
     return NextResponse.json({ error: "Invalid signature" }, { status: 400 })
+  }
+
+  if (!isHandled(event.type)) return NextResponse.json({ received: true, ignored: event.type })
+
+  // Weekly auto-payments paused, resumed or cancelled — including straight in
+  // the Stripe dashboard, or by Stripe after too many failed charges.
+  if (event.type.startsWith("customer.subscription.")) {
+    try {
+      await handleSubscriptionChange(stripe, event.data.object as Stripe.Subscription)
+    } catch (e) {
+      console.error(`${event.type} webhook error:`, e)
+      return NextResponse.json({ error: "Subscription change not recorded" }, { status: 500 })
+    }
+    return NextResponse.json({ received: true })
   }
 
   // Booking Step 2: licence + selfie check finished (or needs another go).
@@ -92,13 +135,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ received: true })
   }
 
-  if (
-    event.type === "charge.dispute.created" ||
-    event.type === "charge.dispute.updated" ||
-    event.type === "charge.dispute.closed"
-  ) {
+  // created, updated, closed, funds_withdrawn, funds_reinstated.
+  if (event.type.startsWith("charge.dispute.")) {
     try {
-      await recordDispute(stripe, event.data.object, event.type === "charge.dispute.created")
+      await recordDispute(stripe, event.data.object as Stripe.Dispute)
     } catch (e) {
       // 500 so Stripe retries — a dispute that never reaches the table has
       // a deadline nobody is watching.
@@ -123,7 +163,7 @@ export async function POST(req: Request) {
       } else if (event.type === "payment_intent.payment_failed") {
         // Every decline is emailed to us. The renter sees card declines on
         // screen; a BECS debit that bounced later also fails the booking.
-        await notifyDeclined(pi)
+        runAfter("Decline email", () => notifyDeclined(pi))
         await failRentalPayment(pi)
       }
     } catch (e) {
@@ -176,6 +216,26 @@ export async function POST(req: Request) {
       ? `${meta.bondWeeks} week${meta.bondWeeks === "1" ? "" : "s"}`
       : "2 weeks"
 
+    // active_rentals drives the bank-transfer reminder email ("pay to BSB…").
+    // A bond belongs to a Stripe subscription that bills itself and gets its
+    // own pre-charge reminder, so it must not land in that table.
+    try {
+      if (!isBondCharge) await insertActiveRental({
+        id: pi.id,
+        vehicleId: meta.vehicleId || "",
+        vehicleName: meta.vehicleName || "",
+        vehicleRego: meta.vehicleRego || "",
+        customerName: meta.customerName || "",
+        customerEmail: meta.customerEmail || "",
+        customerPhone: meta.customerPhone || "",
+        weeklyRent: Number(meta.weeklyRent) || 0,
+      })
+    } catch (e) {
+      console.error("Active rental save error:", e)
+      return NextResponse.json({ error: "Rental not recorded" }, { status: 500 })
+    }
+
+    runAfter("Payment received emails", async () => {
     try {
       await sendEmail(
         SITE_EMAIL,
@@ -329,23 +389,7 @@ export async function POST(req: Request) {
       console.error("Lead save:", e)
     }
 
-    // active_rentals drives the bank-transfer reminder email ("pay to BSB…").
-    // A bond belongs to a Stripe subscription that bills itself and gets its
-    // own pre-charge reminder, so it must not land in that table.
-    try {
-      if (!isBondCharge) await insertActiveRental({
-        id: pi.id,
-        vehicleId: meta.vehicleId || "",
-        vehicleName: meta.vehicleName || "",
-        vehicleRego: meta.vehicleRego || "",
-        customerName: meta.customerName || "",
-        customerEmail: meta.customerEmail || "",
-        customerPhone: meta.customerPhone || "",
-        weeklyRent: Number(meta.weeklyRent) || 0,
-      })
-    } catch (e) {
-      console.error("Active rental save error:", e)
-    }
+    })
   }
 
   // Weekly subscription charges have no metadata; their failures are
@@ -354,6 +398,7 @@ export async function POST(req: Request) {
     const pi = event.data.object as Stripe.PaymentIntent
     const reason = pi.last_payment_error?.message || "Payment declined"
 
+    runAfter("Payment failed emails", async () => {
     try {
       await sendEmail(
         SITE_EMAIL,
@@ -420,6 +465,7 @@ export async function POST(req: Request) {
     } catch (e) {
       console.error("Customer fail email:", e)
     }
+    })
   }
 
   return NextResponse.json({ received: true })
@@ -496,7 +542,9 @@ async function handleExcessPayment(
   )
 }
 
-async function recordDispute(stripe: Stripe, dispute: Stripe.Dispute, isCreated: boolean) {
+async function recordDispute(stripe: Stripe, fromEvent: Stripe.Dispute) {
+  // Events can arrive late or out of order: record the dispute as it is now.
+  const dispute = await stripe.disputes.retrieve(fromEvent.id)
   const chargeId = typeof dispute.charge === "string" ? dispute.charge : dispute.charge.id
   const charge = await stripe.charges.retrieve(chargeId, { expand: ["payment_intent"] })
   const customerId = typeof charge.customer === "string" ? charge.customer : charge.customer?.id
@@ -533,8 +581,9 @@ async function recordDispute(stripe: Stripe, dispute: Stripe.Dispute, isCreated:
     dueBy,
   })
 
-  // Stripe can deliver dispute.created more than once; email on first insert only.
-  if (!isCreated || !created) return
+  // Alert the first time we hear of it, whichever event that was — unless it
+  // is already over and there is nothing left to answer.
+  if (!created || ["won", "lost", "warning_closed", "prevented"].includes(dispute.status)) return
   const deadline = dueBy
     ? new Date(dueBy).toLocaleString("en-AU", {
         timeZone: "Australia/Brisbane",
@@ -542,6 +591,7 @@ async function recordDispute(stripe: Stripe, dispute: Stripe.Dispute, isCreated:
         timeStyle: "short",
       }) + " (Brisbane)"
     : "Not given by Stripe — check the Stripe dashboard"
+  runAfter("Dispute alert email", async () => {
   try {
     await sendEmail(
       SITE_EMAIL,
@@ -580,4 +630,5 @@ async function recordDispute(stripe: Stripe, dispute: Stripe.Dispute, isCreated:
   } catch (e) {
     console.error("Dispute alert email error:", e)
   }
+  })
 }

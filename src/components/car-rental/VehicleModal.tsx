@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useEffect, useRef } from "react"
+import dynamic from "next/dynamic"
 import { X, ChevronLeft, ChevronRight, Check, Upload, Phone } from "lucide-react"
 import ImageWithFallback from "@/components/ui/ImageWithFallback"
 import {
@@ -50,11 +51,23 @@ import {
   useElements,
 } from "@stripe/react-stripe-js"
 
+// Only downloaded for a logged-in admin.
+const BookingLinkButton = dynamic(() => import("@/components/dashboard/BookingLinkButton"), { ssr: false })
+
 // Stripe.js is fetched only once someone reaches the payment step, and never
 // with an empty key — loadStripe("") throws on every car-rental page load.
 const STRIPE_KEY = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY
 let stripePromise: ReturnType<typeof loadStripe> | null = null
 const getStripe = () => (STRIPE_KEY ? (stripePromise ??= loadStripe(STRIPE_KEY)) : null)
+
+/** Opened from an admin booking link (/rent/[token]): rent and bond locked by the token. */
+export interface ModalBookingLink {
+  token: string
+  bondMode: "fixed" | "choose"
+  bondFixed: number | null
+  /** What the admin already typed in, to fill the form with. */
+  customer: { name: string; phone: string; email: string }
+}
 
 interface Props {
   vehicle: RentalVehicle | null
@@ -66,8 +79,7 @@ interface Props {
   openToOffer?: boolean
   /** RENTAL_VERIFICATION_ENABLED (read server-side by the page). */
   verification?: boolean
-  /** Opened from an admin booking link (/rent/[token]): price locked by the token. */
-  bookingLink?: { token: string; bondMode: "fixed" | "choose"; bondFixed: number | null }
+  bookingLink?: ModalBookingLink
 }
 
 /** Id of the price offer this browser made on a vehicle, if any. */
@@ -92,6 +104,12 @@ const EMPTY_FORM = {
 }
 
 type FormState = typeof EMPTY_FORM
+
+function startingForm(link?: ModalBookingLink): FormState {
+  if (!link) return EMPTY_FORM
+  const [firstName = "", ...rest] = link.customer.name.trim().split(/\s+/)
+  return { ...EMPTY_FORM, firstName, lastName: rest.join(" "), phone: link.customer.phone, email: link.customer.email }
+}
 
 /** What /api/rental-payment/create-setup returns for the card / BECS checkout. */
 interface CheckoutInfo {
@@ -181,6 +199,9 @@ export default function VehicleModal({
   bookingLink,
 }: Props) {
   const steps = verification ? STEPS : LEGACY_STEPS
+  // A link has its own saved progress: an application started from the public
+  // page for the same car has a different price.
+  const appKey = bookingLink ? `rental-app:link:${bookingLink.token}` : `rental-app:${vehicle?.id}`
   const applyChecks = verification ? APPLY_CHECKS : LEGACY_CHECKS
   const [view, setView] = useState<View>(initialView)
   const [activeImg, setActiveImg] = useState(0)
@@ -252,7 +273,7 @@ export default function VehicleModal({
     setView(initialView)
     setActiveImg(0)
     setSubmitted(false)
-    setForm(EMPTY_FORM)
+    setForm(startingForm(bookingLink))
     setErrors({})
     setLicenceFront(null)
     setLicenceBack(null)
@@ -260,7 +281,7 @@ export default function VehicleModal({
     setPaySubmitting(false)
     setPayError("")
     setPayMethod(null)
-    setIncludeBond(false)
+    setIncludeBond(bookingLink?.bondMode === "fixed" && Boolean(bookingLink.bondFixed))
     setShowOfferBox(false)
     setOfferAmount("")
     setOfferName("")
@@ -279,14 +300,14 @@ export default function VehicleModal({
     setSignAgreed(false)
     setSignName("")
     setSignError("")
-    setBondOption(null)
+    setBondOption(bookingLink?.bondMode === "fixed" ? "fixed" : null)
     setBondCustom("")
     setPaidStatus(null)
     setSetupClientSecret("")
     setCheckout(null)
     setSetupLoading(false)
     setSetupError("")
-  }, [vehicle?.id, initialView])
+  }, [vehicle?.id, initialView, bookingLink])
 
   // "Make an offer" on the vehicle card opens straight into the negotiation
   // form — this must run after the reset effect above (same render pass,
@@ -324,7 +345,7 @@ export default function VehicleModal({
     if (!vehicle || !verification) return
     let id = ""
     try {
-      id = localStorage.getItem(`rental-app:${vehicle.id}`) || ""
+      id = localStorage.getItem(appKey) || ""
     } catch {
       /* localStorage unavailable */
     }
@@ -336,12 +357,13 @@ export default function VehicleModal({
           setApp(data)
           setForm((f) => ({ ...f, ...data.form }))
           setIdMessage(data.identityMessage)
+          setView((cur) => (cur === "apply" ? nextViewFor(data) : cur))
         } else {
-          localStorage.removeItem(`rental-app:${vehicle.id}`)
+          localStorage.removeItem(appKey)
         }
       })
       .catch(() => {})
-  }, [vehicle, verification])
+  }, [vehicle, verification, appKey])
 
   // Step 4: load the agreement text when the Sign step opens.
   useEffect(() => {
@@ -357,6 +379,18 @@ export default function VehicleModal({
     const el = agreementBox.current
     if (el && agreement && el.scrollHeight <= el.clientHeight + 8) setScrolledToEnd(true)
   }, [agreement])
+
+  // "Send booking link" shows here only for a logged-in admin. The API checks
+  // the login again; this only decides whether to draw the button.
+  const [isAdmin, setIsAdmin] = useState(false)
+  const fromLink = Boolean(bookingLink)
+  useEffect(() => {
+    if (fromLink) return
+    fetch("/api/admin/session", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => setIsAdmin(d.role === "admin" || d.role === "rental"))
+      .catch(() => {})
+  }, [fromLink])
 
   // Lock body scroll while the modal is open.
   useEffect(() => {
@@ -389,20 +423,22 @@ export default function VehicleModal({
   // rate falls back to 0, which the payment step renders as "TBC" rather than
   // asking anyone to deposit $0.00.
   const weekly = v.weeklyRate || 0
-  const bond = weekly * 2
+  // Bank transfer's bond: 2 weeks' rent, or the amount a booking link locks in.
+  const fixedBond = bookingLink?.bondMode === "fixed" ? Math.max(0, bookingLink.bondFixed ?? 0) : null
+  const bond = fixedBond ?? weekly * 2
   // Rent-only by default. The bond is added only when the customer opts in.
   const totalFirst = includeBond ? weekly + bond : weekly
 
   // A negotiated rate approved by the owner replaces the listed rate for the
   // card / direct-debit subscription flow.
-  const effectiveWeekly = approvedPrice ?? weekly
+  // A saved application keeps the rent it was started (and signed) at.
+  const effectiveWeekly = app?.weeklyRate ?? approvedPrice ?? weekly
   // Bond options from the car's recommended bond. The server re-prices the
   // same choice itself; these figures are only for display.
   const recommendedBond = vehicleRecommendedBond(v)
-  const fixedBond = bookingLink?.bondMode === "fixed" ? Math.max(0, bookingLink.bondFixed ?? 0) : null
   const bondOptions =
     fixedBond != null
-      ? [{ option: "fixed" as BondOption, amount: fixedBond, label: fixedBond > 0 ? `${fixedBond} bond (agreed)` : "No bond (agreed)" }]
+      ? [{ option: "fixed" as BondOption, amount: fixedBond, label: fixedBond > 0 ? `$${fixedBond} bond (agreed)` : "No bond (agreed)" }]
       : bondChoices(recommendedBond)
   const bondCheck = !bondOption
     ? null
@@ -508,7 +544,7 @@ export default function VehicleModal({
     setApp(data)
     setIdMessage(data.identityMessage)
     try {
-      localStorage.setItem(`rental-app:${v.id}`, data.rentalId)
+      localStorage.setItem(appKey, data.rentalId)
     } catch {
       /* localStorage unavailable — progress is still saved server-side */
     }
@@ -581,12 +617,17 @@ export default function VehicleModal({
           return
         }
         const { error } = await stripe.verifyIdentity(data.clientSecret)
-        if (error && error.code !== "session_cancelled") setIdMessage(error.message || null)
+        if (error) {
+          // Closed or refused before finishing: nothing to wait for.
+          await refreshApp()
+          if (error.code !== "session_cancelled") setIdMessage(error.message || null)
+          return
+        }
       }
       // The result takes a few seconds after the scan; poll for up to ~90s.
       for (let i = 0; i < 45; i++) {
         const a = await refreshApp()
-        if (!a || a.steps.identity.state !== "waiting") break
+        if (!a || a.steps.identity.state === "done" || a.steps.identity.state === "failed") break
         await new Promise((r) => setTimeout(r, 2000))
       }
     } catch {
@@ -664,10 +705,16 @@ export default function VehicleModal({
         method: "POST",
         body: fd,
       })
+      if (res.status === 409) {
+        // Booking link expired, cancelled or already used: say which.
+        const data = await res.json().catch(() => ({}))
+        setPayError(data.error || `Submission failed. Please call us on ${SITE_PHONE}`)
+        return
+      }
       if (!res.ok) throw new Error(`Request failed (${res.status})`)
       setSubmitted(true)
       try {
-        localStorage.removeItem(`rental-app:${v.id}`)
+        localStorage.removeItem(appKey)
       } catch {}
     } catch (e) {
       console.error(e)
@@ -861,6 +908,13 @@ export default function VehicleModal({
             <X size={15} />
           </button>
         </div>
+
+        {isAdmin && (
+          <div className="flex items-center justify-between gap-3 px-5 py-2 border-b border-line bg-brand-tint flex-shrink-0 on-light">
+            <p className="text-[12px] text-accent">Only admins see this</p>
+            <BookingLinkButton vehicleId={v.id} />
+          </div>
+        )}
 
         {/* ── Scrollable content ── */}
         <div className="flex-1 overflow-y-auto">
@@ -1770,25 +1824,26 @@ export default function VehicleModal({
               </p>
 
               {/* Bond toggle card — bank transfer only; card / BECS choose on the next screen */}
-              <div className="bg-surface border border-line rounded-card p-4 mb-5 on-light">
+              <div className={`bg-surface border border-line rounded-card p-4 mb-5 on-light ${fixedBond === 0 ? "hidden" : ""}`}>
                 <label className="flex items-start gap-3 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={includeBond}
+                    disabled={fixedBond != null}
                     onChange={(e) => setIncludeBond(e.target.checked)}
                     className="mt-1 flex-shrink-0 accent-[#7f85f7] w-4 h-4"
                   />
                   <div className="flex-1">
                     <p className="font-semibold text-[14px] text-[#1a1a2e]">
-                      Bank transfer: also pay security bond now
+                      {fixedBond != null ? "Bank transfer: agreed security bond" : "Bank transfer: also pay security bond now"}
                       <span className="text-[#0f6e56] font-bold ml-2">
                         +${bond.toFixed(2)}
                       </span>
                     </p>
                     <p className="text-[12px] text-muted mt-1 leading-relaxed">
-                      Optional. 2 weeks rent as a refundable bond. If you skip
-                      this now, we will collect the bond in person when you
-                      pick up the vehicle — no online payment required today.
+                      {fixedBond != null
+                        ? "Refundable, as agreed for this booking."
+                        : "Optional. 2 weeks rent as a refundable bond. If you skip this now, we will collect the bond in person when you pick up the vehicle — no online payment required today."}
                     </p>
                   </div>
                 </label>
@@ -1856,7 +1911,7 @@ export default function VehicleModal({
                 </button>
               </div>
 
-              {!includeBond && (
+              {!includeBond && fixedBond !== 0 && (
                 <div className="bg-[#fff8e1] border border-[#f0c040] rounded-[10px] p-3 mb-4">
                   <p className="text-[12px] text-[#7d5a00]">
                     💡 Bank transfer: the bond (${bond.toFixed(2)}) will be collected
@@ -2030,7 +2085,7 @@ export default function VehicleModal({
                     setPaidStatus(status)
                     setSubmitted(true)
                     try {
-                      localStorage.removeItem(`rental-app:${v.id}`)
+                      localStorage.removeItem(appKey)
                     } catch {}
                   }}
                   onBack={() => setPayMethod("card-bond")}
@@ -2087,7 +2142,7 @@ export default function VehicleModal({
                           </span>
                         </p>
                         <p className="text-[11px] text-muted">
-                          2 weeks rent — included today
+                          {fixedBond != null ? "As agreed — included today" : "2 weeks rent — included today"}
                         </p>
                       </div>
                       <p className="font-bold text-[16px] text-[#1a1a2e]">
@@ -2101,7 +2156,7 @@ export default function VehicleModal({
                           Security Bond
                         </p>
                         <p className="text-[11px] text-muted">
-                          To be collected at pickup
+                          {fixedBond === 0 ? "No bond for this booking" : "To be collected at pickup"}
                         </p>
                       </div>
                       <p className="text-[13px] text-muted italic">
@@ -2397,10 +2452,10 @@ export default function VehicleModal({
         {view === "details" && !submitted && (
           <div className="flex-shrink-0 p-4 border-t border-line bg-white flex flex-col gap-2.5 on-light">
             <button
-              onClick={() => setView("apply")}
+              onClick={() => setView(app ? nextViewFor(app) : "apply")}
               className="w-full bg-brand-primary text-white rounded-btn h-12 font-semibold text-[15px] hover:bg-brand-hover transition-all duration-200"
             >
-              🚗 Get on Rent
+              {app ? "Continue your booking" : "🚗 Get on Rent"}
             </button>
             <a
               href={`tel:${SITE_PHONE.replace(/\s/g, "")}`}

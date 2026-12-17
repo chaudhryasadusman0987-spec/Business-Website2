@@ -6,21 +6,22 @@ import {
   getRentalBySubscription,
   markRentalOverdue,
   recordRentalInvoice,
+  setRentalBilling,
   type RentalAgreement,
 } from "@/lib/db"
 import { SITE_EMAIL, SITE_PHONE } from "@/data/site"
 import { escapeHtml as esc } from "@/lib/html"
 import { RENTAL_STATEMENT_SUFFIX } from "@/lib/stripe-server"
+import { runAfter } from "@/lib/run-after"
+import { bondProgress } from "@/lib/rental-bond"
+import { ITEM_BOND, ITEM_RENT, weeklyPriceParams } from "@/lib/rental-subscription"
 import { adminLink } from "@/lib/rental-checkout"
 
 // Weekly billing for card / BECS rentals. One Stripe subscription per rental:
 //   item "rent"            — the rental's agreed weekly rent
 //   item "bond_instalment" — optional, until bond paid reaches the target
 // Item and price metadata carry `kind` so invoices can be split back into
-// rent and bond.
-
-export const ITEM_RENT = "rent"
-export const ITEM_BOND = "bond_instalment"
+// rent and bond. Creating / cancelling subscriptions: lib/rental-subscription.
 
 const money = (n: number) => `$${n.toFixed(2)}`
 
@@ -66,10 +67,34 @@ async function splitInvoice(stripe: Stripe, inv: Stripe.Invoice): Promise<{ rent
   return { rent: other / 100, bond: bond / 100 }
 }
 
+async function openInvoices(stripe: Stripe, subscriptionId: string): Promise<Stripe.Invoice[]> {
+  return (await stripe.invoices.list({ subscription: subscriptionId, status: "open", limit: 100 })).data
+}
+
+/**
+ * The subscription's weekly invoices whose charge failed, oldest first. A
+ * direct debit that is still clearing also shows as "open" but isn't owed.
+ */
+export async function unpaidInvoices(stripe: Stripe, subscriptionId: string): Promise<Stripe.Invoice[]> {
+  const out: Stripe.Invoice[] = []
+  for (const inv of await openInvoices(stripe, subscriptionId)) {
+    if (inv.attempt_count === 0) continue
+    const full = await stripe.invoices.retrieve(inv.id!, { expand: ["payments.data.payment.payment_intent"] })
+    const clearing = full.payments?.data.some((p) => {
+      const pi = p.payment.payment_intent
+      return typeof pi === "object" && pi?.status === "processing"
+    })
+    if (full.status === "open" && !clearing) out.push(full)
+  }
+  return out.sort((a, b) => a.created - b.created)
+}
+
 /**
  * Makes the subscription's bond-instalment item match the rental's bond plan:
  * none when no instalment is set or the target is reached; otherwise the
  * instalment, capped at what is still owed so the last one never overshoots.
+ * Instalments already billed on an unpaid (or still clearing) invoice count as
+ * spoken for, or a late payer would be charged past the target.
  * Changes apply from the next weekly charge (no proration).
  */
 export async function syncBondInstalment(stripe: Stripe, rental: RentalAgreement): Promise<string> {
@@ -77,27 +102,26 @@ export async function syncBondInstalment(stripe: Stripe, rental: RentalAgreement
   const sub = await stripe.subscriptions.retrieve(rental.stripeSubscriptionId)
   if (sub.status === "canceled" || sub.status === "incomplete_expired") return "Subscription is cancelled."
   const item = sub.items.data.find((i) => i.metadata?.kind === ITEM_BOND)
-  const owed = Math.max(0, (rental.bondTarget ?? 0) - rental.bondPaid)
+  let billed = 0
+  if (rental.bondInstalment > 0) {
+    for (const inv of await openInvoices(stripe, sub.id)) billed += (await splitInvoice(stripe, inv)).bond
+  }
+  const owed = Math.max(0, (rental.bondTarget ?? 0) - rental.bondPaid - billed)
   const desired = rental.bondInstalment > 0 ? Math.min(rental.bondInstalment, owed) : 0
   const desiredCents = Math.round(desired * 100)
 
   if (desiredCents === 0) {
     if (!item) return "No bond instalment."
     await stripe.subscriptionItems.del(item.id, { proration_behavior: "none" })
-    return owed === 0 ? "Bond target reached — instalment removed." : "Bond instalment removed."
+    return owed > 0
+      ? "Bond instalment removed."
+      : billed > 0
+        ? "Last bond instalment is billed but not paid yet — no more will be added."
+        : "Bond target reached — instalment removed."
   }
   if (item && item.price.unit_amount === desiredCents) return `Bond instalment ${money(desired)}/week.`
 
-  const price = await stripe.prices.create({
-    unit_amount: desiredCents,
-    currency: "aud",
-    recurring: { interval: "week" },
-    metadata: { kind: ITEM_BOND, rentalId: rental.id },
-    product_data: {
-      name: `Bond instalment — ${rental.vehicleName} (${rental.vehicleRego})`,
-      statement_descriptor: RENTAL_STATEMENT_SUFFIX,
-    },
-  })
+  const price = await stripe.prices.create(weeklyPriceParams(rental, ITEM_BOND, desiredCents))
   if (item) {
     await stripe.subscriptionItems.update(item.id, { price: price.id, proration_behavior: "none" })
   } else {
@@ -139,26 +163,39 @@ function shell(color: string, title: string, body: string): string {
   </div>`
 }
 
-function bondProgress(r: RentalAgreement): string {
-  return r.bondTarget && r.bondTarget > 0
-    ? `${money(r.bondPaid)} of ${money(r.bondTarget)}`
-    : r.bondPaid > 0
-      ? money(r.bondPaid)
-      : "No bond"
-}
-
 /**
  * invoice.paid — a weekly charge went through. Records it (once), adds the
  * bond instalment to bond_paid, clears "overdue", re-syncs the instalment
  * (removing it when the target is reached) and emails the receipts.
  */
-export async function handleInvoicePaid(stripe: Stripe, inv: Stripe.Invoice): Promise<void> {
-  if (!inv.id || inv.amount_paid <= 0) return // $0 trial invoice at sign-up
+export async function handleInvoicePaid(stripe: Stripe, event: Stripe.Invoice): Promise<void> {
+  if (!event.id) return
+  // Read it fresh: the event is a snapshot in the webhook endpoint's own API
+  // version, whose invoice fields may be laid out differently.
+  const inv = await stripe.invoices.retrieve(event.id)
+  if (inv.status !== "paid") return
+  // `total`, not amount_paid: an invoice we mark paid outside Stripe (cash, bank
+  // transfer) is settled too. $0 = the trial invoice at sign-up.
+  if (!inv.id || inv.total <= 0) return
   const rental = await rentalForInvoice(inv)
   if (!rental) return // not a rental subscription
   const { rent, bond } = await splitInvoice(stripe, inv)
-  const total = inv.amount_paid / 100
-  const fresh = await recordRentalInvoice(rental.id, inv.id, rent, bond, total)
+  const total = inv.total / 100
+  const sid = subId(inv.parent?.subscription_details?.subscription)
+  // Paying one week doesn't clear "overdue" while another is still unpaid.
+  const owing = sid && rental.overdueSince
+    ? (await unpaidInvoices(stripe, sid)).find((i) => i.id !== inv.id)
+    : undefined
+  const fresh = await recordRentalInvoice(
+    rental.id,
+    inv.id,
+    rent,
+    bond,
+    total,
+    owing
+      ? { invoiceId: owing.id!, url: owing.hosted_invoice_url ?? null, since: new Date(owing.created * 1000) }
+      : null,
+  )
   if (!fresh) return // duplicate delivery
 
   const updated = (await getRentalAgreement(rental.id)) ?? rental
@@ -170,10 +207,9 @@ export async function handleInvoicePaid(stripe: Stripe, inv: Stripe.Invoice): Pr
     bondNote = "⚠️ Could not update the bond instalment — check it in /rental-admin."
   }
 
-  const sid = subId(inv.parent?.subscription_details?.subscription)
   const sub = sid ? await stripe.subscriptions.retrieve(sid).catch(() => null) : null
   const nextAt = sub?.items.data[0]?.current_period_end
-  const next = nextAt
+  const next = nextAt && sub?.status !== "canceled"
     ? new Date(nextAt * 1000).toLocaleDateString("en-AU", {
         timeZone: "Australia/Brisbane",
         weekday: "long",
@@ -197,6 +233,7 @@ export async function handleInvoicePaid(stripe: Stripe, inv: Stripe.Invoice): Pr
   ]
   const first = updated.customerName.split(" ")[0]
 
+  runAfter("Weekly payment emails", async () => {
   try {
     await sendRentalEmail(
       updated.id,
@@ -232,6 +269,7 @@ export async function handleInvoicePaid(stripe: Stripe, inv: Stripe.Invoice): Pr
   } catch (e) {
     console.error("Weekly summary email:", e)
   }
+  })
 }
 
 /**
@@ -239,8 +277,11 @@ export async function handleInvoicePaid(stripe: Stripe, inv: Stripe.Invoice): Pr
  * invoice fails, emails the renter a link to pay it now and emails us. Stripe
  * keeps retrying on its own; a later success clears "overdue" via invoice.paid.
  */
-export async function handleInvoiceFailed(stripe: Stripe, inv: Stripe.Invoice): Promise<void> {
-  if (!inv.id) return
+export async function handleInvoiceFailed(stripe: Stripe, event: Stripe.Invoice): Promise<void> {
+  if (!event.id) return
+  // Read it fresh: by the time a delayed event arrives it may be paid or voided.
+  const inv = await stripe.invoices.retrieve(event.id)
+  if (!inv.id || inv.status !== "open") return
   const rental = await rentalForInvoice(inv)
   if (!rental || rental.status !== "active") return
   // The hosted invoice page is Stripe's own "pay this invoice" link.
@@ -248,14 +289,17 @@ export async function handleInvoiceFailed(stripe: Stripe, inv: Stripe.Invoice): 
     inv.hosted_invoice_url ??
     (await stripe.invoices.retrieve(inv.id).catch(() => null))?.hosted_invoice_url ??
     null
-  const firstFailure = await markRentalOverdue(rental.id, inv.id, url, new Date(inv.created * 1000))
+  const firstFailure = await markRentalOverdue(rental.id, inv.id, url, new Date(inv.created * 1000), inv.attempt_count > 1)
   if (!firstFailure) return
+  // Its bond instalment now counts as billed: cap what next week adds.
+  await syncBondInstalment(stripe, rental).catch((e) => console.error("Bond sync after failure:", rental.id, e))
 
   const amount = money(inv.amount_due / 100)
   const reason =
     inv.last_finalization_error?.message ||
     "Your bank declined the payment."
   const label = `${rental.vehicleName} (${rental.vehicleRego})`
+  runAfter("Overdue emails", async () => {
   try {
     await sendRentalEmail(
       rental.id,
@@ -304,4 +348,40 @@ export async function handleInvoiceFailed(stripe: Stripe, inv: Stripe.Invoice): 
   } catch (e) {
     console.error("Overdue admin email:", e)
   }
+  })
+}
+
+/**
+ * customer.subscription.* — keeps "paused / cancelled" in /rental-admin true
+ * when it was changed in Stripe rather than here, and warns us if Stripe
+ * itself stopped the weekly payments.
+ */
+export async function handleSubscriptionChange(stripe: Stripe, event: Stripe.Subscription): Promise<void> {
+  // Null until checkout / "Start weekly auto-payments" has linked it.
+  const rental = await getRentalBySubscription(event.id)
+  if (!rental) return
+  const sub = await stripe.subscriptions.retrieve(event.id)
+  const ended = sub.status === "canceled" || sub.status === "incomplete_expired"
+  // A pause with an end date is "skip one week", not a paused rental.
+  const state = ended ? "cancelled" : sub.pause_collection && !sub.pause_collection.resumes_at ? "paused" : "active"
+  if (state === rental.billingState) return
+  await setRentalBilling(rental.id, { billingState: state })
+
+  const why = sub.cancellation_details?.reason
+  if (!ended || rental.status !== "active" || (why !== "payment_failed" && why !== "payment_disputed")) return
+  runAfter("Auto-payments stopped email", () =>
+    sendEmail(
+      SITE_EMAIL,
+      `⚠️ Weekly payments STOPPED by Stripe — ${rental.vehicleRego} — ${rental.customerName}`,
+      shell(
+        "#c62828",
+        "Weekly payments stopped",
+        `<p>Stripe cancelled the weekly payments for <strong>${esc(rental.customerName)}</strong>
+          (${esc(rental.customerPhone)}), ${esc(rental.vehicleName)} (${esc(rental.vehicleRego)}), because
+          ${why === "payment_failed" ? "the payments kept failing" : "a payment was disputed"}.
+          The rental is still open and no more rent will be charged.</p>
+         <p><a href="${adminLink(rental.id)}" style="color:#7f85f7;font-weight:bold">Open this rental in /rental-admin →</a></p>`,
+      ),
+    ),
+  )
 }

@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server"
 import { getRentalAgreement, setIdentitySession } from "@/lib/db"
 import { stripeClient } from "@/lib/stripe-server"
-import { createIdentitySession, identityPassed } from "@/lib/rental-identity"
+import { linkProblem } from "@/lib/booking-links-server"
+import { createIdentitySession, evaluateIdentity, identityConfigured, identityPassed } from "@/lib/rental-identity"
 
 import { verificationEnabled } from "@/lib/rental-flags"
 
@@ -21,12 +22,23 @@ export async function POST(req: Request) {
     if (identityPassed(r.identityStatus)) {
       return NextResponse.json({ alreadyVerified: true })
     }
+    const closed = await linkProblem(r)
+    if (closed) return NextResponse.json({ error: closed }, { status: 409 })
+    if (!identityConfigured()) {
+      // Without it every scan would be paid for but could never be checked.
+      throw new Error("STRIPE_IDENTITY_KEY (restricted key, rk_...) is not set")
+    }
     const stripe = stripeClient()
     // A scan still open can be continued rather than paid for twice.
-    if (r.identitySessionId && (r.identityStatus === "pending" || r.identityStatus === "requires_input")) {
+    if (r.identitySessionId && ["pending", "processing", "requires_input"].includes(r.identityStatus ?? "")) {
       const s = await stripe.identity.verificationSessions.retrieve(r.identitySessionId)
       if (s.status === "requires_input" && s.client_secret) {
         return NextResponse.json({ clientSecret: s.client_secret })
+      }
+      // Already submitted: wait for that result instead of a second scan.
+      if (s.status === "processing" || s.status === "verified") {
+        await evaluateIdentity(stripe, r)
+        return NextResponse.json({ submitted: true })
       }
     }
     const session = await createIdentitySession(stripe, r)

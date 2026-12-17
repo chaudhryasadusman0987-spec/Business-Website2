@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server"
-import { getRentalAgreement, getVehicle } from "@/lib/db"
+import { getRentalAgreement } from "@/lib/db"
 import { readyToSign } from "@/lib/rental-application"
-import { recommendedBond } from "@/lib/vehicles"
-import { agreementHash, buildAgreementText } from "@/lib/rental-agreement"
+import { agreementHash, agreementTextFor } from "@/lib/rental-agreement"
 
 import { verificationEnabled } from "@/lib/rental-flags"
 
 export const runtime = "nodejs"
+// Without this, a build with the flag off bakes in the 404 below.
+export const dynamic = "force-dynamic"
 
 // Step 4 — the full agreement text for the scroll box, built from the
 // application and the car's current data, plus its SHA-256 so /sign can
@@ -21,10 +22,6 @@ export async function GET(req: Request) {
   if (!readyToSign(r)) {
     return NextResponse.json({ error: "Please verify your licence first." }, { status: 400 })
   }
-  const vehicle = await getVehicle(r.vehicleId)
-  const text = buildAgreementText(r, {
-    recommendedBond: vehicle ? recommendedBond(vehicle) : 0,
-    insuranceExcess: vehicle?.insuranceExcess,
-  })
+  const text = await agreementTextFor(r)
   return NextResponse.json({ text, hash: agreementHash(text) })
 }

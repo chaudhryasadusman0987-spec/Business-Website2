@@ -3,9 +3,10 @@ import { sendEmail, type EmailAttachment } from "@/lib/mailer"
 import { appendLead } from "@/lib/leads-store"
 import {
   activateBankTransferApplication,
-  getValidBookingLink,
+  getRentalAgreement,
   getVehicle,
   insertRentalAgreement,
+  setRentalBookingToken,
 } from "@/lib/db"
 import { isBookable, paymentReference } from "@/lib/vehicles"
 import {
@@ -23,6 +24,10 @@ import {
   BANK_ACCOUNT,
   BANK_PAYID,
 } from "@/data/site"
+
+import { readyToPay } from "@/lib/rental-application"
+import { verificationEnabled } from "@/lib/rental-flags"
+import { openBookingLink } from "@/lib/booking-links-server"
 
 // nodemailer + Buffer need the Node runtime (not edge).
 export const runtime = "nodejs"
@@ -97,7 +102,63 @@ async function toAttachment(
 export async function POST(req: Request) {
   try {
     const fd = await req.formData()
-    const get = (k: string) => ((fd.get(k) as string) || "").trim()
+    const raw = (k: string) => ((fd.get(k) as string) || "").trim()
+
+    // Verification on: bank transfer needs the same verified licence and
+    // signature as card / direct debit, and uses the details that were checked.
+    const application =
+      verificationEnabled() && raw("applicationId") ? await getRentalAgreement(raw("applicationId")) : null
+    if (
+      verificationEnabled() &&
+      (!application ||
+        application.status !== "pending_payment" ||
+        !readyToPay(application) ||
+        application.vehicleId !== raw("vehicleId"))
+    ) {
+      return NextResponse.json(
+        { error: "Please verify your licence and sign the agreement first." },
+        { status: 400 },
+      )
+    }
+
+    // Booking link: the rent and bond come from the link, never the browser.
+    const token = application ? application.bookingToken : raw("bookingToken")
+    const open = token ? await openBookingLink(token) : null
+    if (open && (!open.ok || open.vehicle.id !== raw("vehicleId"))) {
+      return NextResponse.json(
+        { error: open.ok ? "This booking link is for a different car." : open.error },
+        { status: 409 },
+      )
+    }
+    const link = open?.ok ? open.link : null
+    const fromLink: Record<string, string> = {}
+    if (link) {
+      // Bank transfer's own choice is 2 weeks' bond or none, unless it is locked.
+      const bond =
+        link.bondMode === "fixed"
+          ? Math.max(0, link.bondFixed ?? 0)
+          : raw("bondPaidOnline") === "true"
+            ? link.weeklyRate * 2
+            : 0
+      fromLink.weeklyRent = String(link.weeklyRate)
+      fromLink.bondAmount = String(bond)
+      fromLink.bondPaidOnline = String(bond > 0)
+      fromLink.totalAmount = String(link.weeklyRate + bond)
+    }
+    const checked: Record<string, string | null> = application
+      ? {
+          firstName: application.customerName.split(" ")[0],
+          lastName: application.customerName.split(" ").slice(1).join(" "),
+          dob: application.dob,
+          address: application.customerAddress,
+          phone: application.customerPhone,
+          email: application.customerEmail,
+          licenceState: application.licenceState,
+          licenceNumber: application.licenceNumber,
+          weeklyRent: String(application.agreedWeeklyRate),
+        }
+      : {}
+    const get = (k: string) => fromLink[k] ?? checked[k] ?? raw(k)
 
     const firstName = get("firstName")
     const lastName = get("lastName")
@@ -134,11 +195,8 @@ export async function POST(req: Request) {
     let bondLabel = ""
     try {
       const vehicle = get("vehicleId") ? await getVehicle(get("vehicleId")) : null
-      // An admin booking link locks the price and books the car whatever its status.
-      const link = get("bookingToken") ? await getValidBookingLink(get("bookingToken")) : null
-      const linkOk = !!link && !!vehicle && link.vehicleId === vehicle.id
       if (vehicle) {
-        if (!linkOk && !isBookable(vehicle)) {
+        if (!isBookable(vehicle)) {
           return NextResponse.json(
             { error: "This car can't be booked yet — register your interest on the contact page." },
             { status: 400 },
@@ -146,12 +204,13 @@ export async function POST(req: Request) {
         }
         vehicleRego = vehicle.rego
         paymentRef = paymentReference(vehicle)
-        const weeklyRate = linkOk ? link!.weeklyRate : vehicle.weeklyRate
+        const weeklyRate = link ? link.weeklyRate : vehicle.weeklyRate
         if (weeklyRate > 0) {
-          weeklyLabel = `${weeklyRate.toLocaleString("en-AU")} per week` + (linkOk ? " (booking link)" : "")
+          weeklyLabel = `${weeklyRate.toLocaleString("en-AU")} per week` + (link ? " (booking link)" : "")
         }
-        if (vehicle.bond > 0) {
-          bondLabel = `$${vehicle.bond.toLocaleString("en-AU")}`
+        const listedBond = link?.bondMode === "fixed" ? link.bondFixed ?? 0 : vehicle.bond
+        if (listedBond > 0) {
+          bondLabel = `$${listedBond.toLocaleString("en-AU")}`
         }
       }
     } catch (e) {
@@ -171,7 +230,9 @@ export async function POST(req: Request) {
     const weeklyRent = money(get("weeklyRent"))
     const bondAmount = bondPaidOnline
       ? money(get("bondAmount"))
-      : "Pay at pickup"
+      : link?.bondMode === "fixed"
+        ? "No bond (agreed)"
+        : "Pay at pickup"
     const totalAmount = money(get("totalAmount"))
 
     const attachments = (
@@ -246,7 +307,9 @@ export async function POST(req: Request) {
             ${
               attachments.length
                 ? `Driving licence photos attached (${attachments.length}).`
-                : "No driving licence photos were attached — ask the applicant to email them."
+                : application
+                  ? "Licence verified by Stripe Identity and rental agreement signed."
+                  : "No driving licence photos were attached — ask the applicant to email them."
             }
           </p>
 
@@ -408,9 +471,10 @@ export async function POST(req: Request) {
             bondAmount: bondPaidOnline ? Number(get("bondAmount")) || 0 : 0,
           })
         : false
-      if (vehicleId && !activated) {
+      if (vehicleId && !activated && !application) {
+        const id = `bank-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
         await insertRentalAgreement({
-          id: `bank-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+          id,
           vehicleId,
           vehicleName,
           vehicleRego,
@@ -426,6 +490,7 @@ export async function POST(req: Request) {
           stripeSubscriptionId: "",
           stripePaymentMethodId: "",
         })
+        if (link) await setRentalBookingToken(id, link.token)
       }
     } catch (e) {
       console.error("Active rental record failed:", e)

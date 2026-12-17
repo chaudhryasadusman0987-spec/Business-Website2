@@ -8,10 +8,11 @@ export function verificationEnabled(): boolean {
   return process.env.RENTAL_VERIFICATION_ENABLED === "true"
 }
 
-/** Weekly auto-payments (Stripe subscription from the first payment, first
- *  weekly charge 7 days later), as the original checkout did. Default ON;
- *  RENTAL_WEEKLY_BILLING_ENABLED=false makes the first payment only save the
- *  card / BECS mandate for later. */
-export function weeklyBillingEnabled(): boolean {
-  return process.env.RENTAL_WEEKLY_BILLING_ENABLED !== "false"
+/** Weekly auto-payments. Gates CREATING a rental's Stripe subscription, both
+ *  after the first payment and from the admin's "Start weekly auto-payments"
+ *  button. Default OFF (only "true" turns it on): the first payment then just
+ *  saves the card / BECS mandate. Subscriptions that already exist keep
+ *  charging, sending receipts and obeying the admin controls either way. */
+export function autopayEnabled(): boolean {
+  return process.env.RENTAL_AUTOPAY_ENABLED === "true"
 }

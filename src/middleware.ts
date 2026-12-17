@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { rolesFromRequest, type AdminRole } from "@/lib/admin-auth"
+import { SITE_PHONE_LOCAL } from "@/data/site"
 
 // Guards every /api route in one place:
 //   1. Admin-only routes require a valid session cookie (see lib/admin-auth).
@@ -62,10 +63,13 @@ const LIMITS: { path: RegExp; max: number; windowMs: number }[] = [
   { path: /^\/api\/admin\/session$/, max: 8, windowMs: 15 * 60_000 },
   { path: /^\/api\/chat$/, max: 20, windowMs: 60_000 },
   {
-    path: /^\/api\/(contact|newsletter|leads|quote\/[\w-]+|rental-application|rental-payment\/(negotiate-price|create-intent|create-setup|start-subscription|accept-terms|licence)|agreements\/[\w-]+\/(sign|card))$/,
+    path: /^\/api\/(contact|newsletter|leads|quote\/[\w-]+|rental-application(\/(start|identity|sign))?|rental-payment\/(negotiate-price|create-intent|create-setup|start-subscription|accept-terms|licence)|agreements\/[\w-]+\/(sign|card))$/,
     max: 6,
     windowMs: 60_000,
   },
+  { path: /^\/api\/booking-link\/opened$/, max: 20, windowMs: 60_000 },
+  // Admin-only, but it can send email.
+  { path: /^\/api\/rental-admin\/booking-links$/, max: 30, windowMs: 60_000 },
 ]
 
 const hits = new Map<string, number[]>()
@@ -107,7 +111,14 @@ export async function middleware(req: NextRequest) {
     if (!have.some((r) => roles.includes(r))) {
       return NextResponse.json({ error: "Unauthorised" }, { status: 401 })
     }
-    return NextResponse.next()
+  }
+
+  // Booking links: one shared counter per visitor, so trying lots of different
+  // tokens counts towards the same limit.
+  if (pathname.startsWith("/rent/") && rateLimited(`rent|${clientIp(req)}`, 60, 60_000)) {
+    return new NextResponse(`Too many requests. Please wait a minute, or call us on ${SITE_PHONE_LOCAL}.`, {
+      status: 429,
+    })
   }
 
   if (req.method === "POST") {
@@ -124,5 +135,5 @@ export async function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: "/api/:path*",
+  matcher: ["/api/:path*", "/rent/:path*"],
 }

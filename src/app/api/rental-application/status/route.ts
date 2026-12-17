@@ -7,6 +7,8 @@ import { evaluateIdentity } from "@/lib/rental-identity"
 import { verificationEnabled } from "@/lib/rental-flags"
 
 export const runtime = "nodejs"
+// Without this, a build with the flag off bakes in the 404 below.
+export const dynamic = "force-dynamic"
 
 // Resume / poll: the application's details and step status. While a licence
 // scan is in progress it re-reads the Stripe Identity session, so the browser
@@ -20,7 +22,7 @@ export async function GET(req: Request) {
   const inProgress = ["pending", "processing", "requires_input"].includes(r.identityStatus ?? "")
   if (r.status === "pending_payment" && r.identitySessionId && inProgress) {
     try {
-      message = (await evaluateIdentity(stripeClient(), r)).message
+      message = await evaluateIdentity(stripeClient(), r)
       r = (await getRentalAgreement(id))!
     } catch (e) {
       console.error("Identity refresh:", e)

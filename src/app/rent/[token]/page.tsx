@@ -1,14 +1,15 @@
 import type { Metadata } from "next"
 import Link from "next/link"
-import { getValidBookingLink, getVehicle } from "@/lib/db"
+import { Phone } from "lucide-react"
+import { openBookingLink, type LinkProblem } from "@/lib/booking-links-server"
 import { recommendedBond, toPublicVehicle } from "@/lib/vehicles"
+import { withPhotoUrls } from "@/lib/vehicle-photos"
 import { verificationEnabled } from "@/lib/rental-flags"
-import { SITE_PHONE } from "@/data/site"
+import { SITE_PHONE_HREF, SITE_PHONE_LOCAL } from "@/data/site"
 import RentBookingClient from "./RentBookingClient"
 
-// A price-locked booking link an admin sent the renter (e.g. on WhatsApp).
-// Opens the normal booking flow for one car; the weekly price (and the bond,
-// if the admin fixed it) come from the token, server-side.
+// A price-locked booking link an admin sent the renter (WhatsApp, SMS, email
+// or QR code). The weekly rent and the bond come from the token, server-side.
 
 export const dynamic = "force-dynamic"
 export const metadata: Metadata = {
@@ -16,19 +17,45 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 }
 
-export default async function RentLinkPage({ params }: { params: { token: string } }) {
-  const link = await getValidBookingLink(params.token).catch(() => null)
-  const vehicle = link ? await getVehicle(link.vehicleId).catch(() => null) : null
+const MESSAGES: Record<LinkProblem | "error", { title: string; text: string }> = {
+  expired: {
+    title: "This booking link has expired",
+    text: "Give us a call and we'll send you a new one straight away.",
+  },
+  used: {
+    title: "This booking is already complete",
+    text: "This link has already been used to book the car. If you have a question about your booking, give us a call.",
+  },
+  unavailable: {
+    title: "Sorry, this car isn't available right now",
+    text: "Give us a call and we'll find you another one.",
+  },
+  error: {
+    title: "We couldn't load your booking",
+    text: "Please try again in a minute, or give us a call.",
+  },
+}
 
-  if (!link || !vehicle) {
+export default async function RentLinkPage({ params }: { params: { token: string } }) {
+  const open = await openBookingLink(params.token).catch((e) => {
+    console.error("Booking link page:", e)
+    return null
+  })
+
+  if (!open?.ok) {
+    const m = MESSAGES[open ? open.reason : "error"]
     return (
-      <div className="min-h-[60vh] flex items-center justify-center px-4 py-20">
-        <div className="max-w-[440px] text-center">
-          <h1 className="font-bold text-[24px] text-[#1a1a2e] mb-3">This booking link has expired</h1>
-          <p className="text-muted text-[14px] mb-6">
-            Booking links last 7 days. Please call us on <strong>{SITE_PHONE}</strong> and we&apos;ll send you a new one.
-          </p>
-          <Link href="/services/car-rental" className="text-accent font-semibold underline">
+      <div className="min-h-[70vh] flex items-center justify-center px-5 py-16">
+        <div className="max-w-[420px] w-full text-center">
+          <h1 className="font-bold text-[24px] leading-tight text-[#1a1a2e] mb-3">{m.title}</h1>
+          <p className="text-muted text-[15px] mb-7">{m.text}</p>
+          <a
+            href={SITE_PHONE_HREF}
+            className="flex items-center justify-center gap-2 bg-brand-primary text-white rounded-btn h-14 font-semibold text-[16px] hover:bg-brand-hover"
+          >
+            <Phone size={18} /> Call {SITE_PHONE_LOCAL}
+          </a>
+          <Link href="/services/car-rental" className="inline-block mt-5 text-accent text-[14px] font-semibold underline">
             See all our cars
           </Link>
         </div>
@@ -36,21 +63,25 @@ export default async function RentLinkPage({ params }: { params: { token: string
     )
   }
 
-  // Public record of the car, with the link's locked price in place of the
-  // listed one (the server re-reads the token at payment; this is display).
-  const pub = toPublicVehicle(vehicle)
-  const shown = {
-    ...pub,
-    weeklyRate: link.weeklyRate,
-    bond: link.bondMode === "fixed" ? link.bondFixed ?? 0 : vehicle.bond,
-    bondAmount: recommendedBond(vehicle),
-  }
+  // Public record of the car, with the link's rent in place of the listed one.
+  // Display only: the server re-reads the token at every step that matters.
+  const { link, vehicle } = open
   return (
     <RentBookingClient
-      vehicle={shown}
-      customerName={link.customerName}
+      vehicle={{
+        ...withPhotoUrls(toPublicVehicle(vehicle)),
+        weeklyRate: link.weeklyRate,
+        bond: link.bondMode === "fixed" ? link.bondFixed ?? 0 : vehicle.bond,
+        bondAmount: recommendedBond(vehicle),
+      }}
       verification={verificationEnabled()}
-      bookingLink={{ token: link.token, bondMode: link.bondMode, bondFixed: link.bondFixed }}
+      expiresAt={link.expiresAt}
+      bookingLink={{
+        token: link.token,
+        bondMode: link.bondMode,
+        bondFixed: link.bondFixed,
+        customer: { name: link.customerName ?? "", phone: link.customerPhone ?? "", email: link.customerEmail ?? "" },
+      }}
     />
   )
 }

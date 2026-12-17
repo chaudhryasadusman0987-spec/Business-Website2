@@ -12,7 +12,16 @@ interface BillingData {
     billingState: string | null
     overdueSince: string | null
     overdueInvoiceUrl: string | null
+    status: string
+    stripeCustomerId: string | null
+    stripePaymentMethodId: string | null
+    cardBrand: string | null
+    cardLast4: string | null
+    paymentMethod: string
+    termsAcceptedAt: string | null
   }
+  stripeError: boolean
+  autopayEnabled: boolean
   subscription: {
     id: string
     status: string
@@ -42,6 +51,7 @@ export default function RentalBillingPanel({ rentalId }: { rentalId: string }) {
   const [target, setTarget] = useState("")
   const [paid, setPaid] = useState("")
   const [instalment, setInstalment] = useState("")
+  const [startDate, setStartDate] = useState("")
 
   const load = useCallback(() => {
     fetch(`/api/rental-payment/billing?rentalId=${encodeURIComponent(rentalId)}`, { cache: "no-store" })
@@ -94,7 +104,9 @@ export default function RentalBillingPanel({ rentalId }: { rentalId: string }) {
         <span>
           <strong>Billing:</strong>{" "}
           {!sub
-            ? "No subscription"
+            ? data.stripeError
+              ? "Could not read Stripe — try again"
+              : "Weekly auto-payments not started"
             : sub.status === "canceled"
               ? "Cancelled"
               : sub.paused
@@ -153,7 +165,7 @@ export default function RentalBillingPanel({ rentalId }: { rentalId: string }) {
             className={btn}
             disabled={busy}
             onClick={() =>
-              act("bond_plan", { target: Number(target), paid: Number(paid), instalment: Number(instalment || 0) })
+              act("bond_plan", { target: Number(target), paid: Number(paid), instalment: Number(instalment || 0), paidWas: r.bondPaid })
             }
           >
             Save bond plan
@@ -163,6 +175,56 @@ export default function RentalBillingPanel({ rentalId }: { rentalId: string }) {
           The instalment is added to each weekly charge until the target is reached, then removed automatically.
         </p>
       </div>
+
+      {/* Start weekly auto-payments */}
+      {cancelled && !data.stripeError && (
+        <div className="bg-white border border-[#e8e8f0] rounded-[10px] p-3">
+          <p className="font-semibold text-[13px] text-[#1a1a2e] mb-2">Start weekly auto-payments</p>
+          {!data.autopayEnabled ? (
+            <p className="text-[12px] text-[#666]">Switched off. Set RENTAL_AUTOPAY_ENABLED=true in Vercel to use this.</p>
+          ) : r.status !== "active" ? (
+            <p className="text-[12px] text-[#666]">Available once the rental is active.</p>
+          ) : !r.stripeCustomerId || !r.stripePaymentMethodId ? (
+            <p className="text-[12px] text-[#666]">This renter has no saved card or direct debit.</p>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-end gap-3 text-[12px] text-[#666]">
+                <label>
+                  First charge date
+                  <br />
+                  <input
+                    type="date"
+                    className={`${input} !w-[150px]`}
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                  />
+                </label>
+                <button
+                  className={btn}
+                  disabled={busy || !startDate}
+                  onClick={() =>
+                    act(
+                      "start",
+                      { startDate },
+                      `Charge $${r.agreedWeeklyRate.toFixed(2)} rent every week, starting ${fmtDate(Date.parse(`${startDate}T09:00:00+10:00`))}?` +
+                        (r.termsAcceptedAt
+                          ? ""
+                          : "\n\nThere is no record of this renter agreeing to automatic weekly charges. A card saved when signing the lease was only approved for the insurance excess. Get their OK in writing first."),
+                    )
+                  }
+                >
+                  Start weekly auto-payments
+                </button>
+              </div>
+              <p className="text-[11px] text-[#9496a8] mt-2">
+                ${r.agreedWeeklyRate.toFixed(2)}/week (this rental&apos;s agreed rent) from the saved{" "}
+                {r.paymentMethod === "au_becs_debit" ? "direct debit" : r.cardBrand || "card"}
+                {r.cardLast4 && ` ending ${r.cardLast4}`}. Nothing is charged before the date you pick.
+              </p>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Billing controls */}
       {!cancelled && (
@@ -198,18 +260,24 @@ export default function RentalBillingPanel({ rentalId }: { rentalId: string }) {
           </button>
           <button
             className={btn}
-            disabled={busy || sub?.paused}
+            disabled={busy || (sub?.paused && !r.overdueSince)}
             onClick={() =>
-              act("charge_now", {}, "Charge one week now? Weekly charges will then fall on today's weekday.")
+              act(
+                "charge_now",
+                { nextChargeAt: sub?.nextChargeAt },
+                r.overdueSince
+                  ? "Try the overdue payment again now?"
+                  : "Charge one week now? A new week starts today: days already paid for aren't credited, and weekly charges then fall on today's weekday.",
+              )
             }
           >
-            Charge now
+            {r.overdueSince ? "Charge now (overdue week)" : "Charge now"}
           </button>
           <button
             className={`${btn} !text-[#c62828] hover:!border-[#c62828]`}
             disabled={busy}
             onClick={() =>
-              act("cancel", {}, "Cancel weekly billing for this rental? This can't be undone here.")
+              act("cancel", {}, "Cancel weekly auto-payments for this rental? No more charges will be taken.")
             }
           >
             Cancel billing

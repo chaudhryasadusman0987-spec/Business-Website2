@@ -17,6 +17,7 @@ import {
 import { vehicleLabel } from "@/lib/vehicles"
 import { bondOptionLabel } from "@/lib/rental-bond"
 import RentalBillingPanel, { daysSince } from "@/components/dashboard/RentalBillingPanel"
+import ApplicationSteps, { type IdentityResult, type Steps } from "@/components/dashboard/ApplicationSteps"
 import RentalChecklist from "@/components/dashboard/RentalChecklist"
 import AccidentClaimsPanel from "@/components/dashboard/AccidentClaimsPanel"
 
@@ -137,14 +138,15 @@ export default function ActiveRentalsDbTab() {
       </p>
       <div className="bg-[#fff8e1] border border-[#f0c040] rounded-[10px] p-3 mb-6">
         <p className="text-[12px] text-[#7d5a00]">
-          ⚠️ This is the only place a rental subscription gets cancelled —
-          there is no cancel option on the customer-facing site. Confirming a
-          return cancels weekly billing and removes the customer&apos;s saved
-          card/bank details.
+          ⚠️ Weekly payments can only be cancelled here — there is no cancel
+          option on the customer-facing site. Confirming a return cancels them
+          automatically and removes the customer&apos;s saved card/bank details.
         </p>
       </div>
 
       <TrustedRenters onChange={load} />
+
+      <PendingApplications focusId={focusId} />
 
       {error && (
         <div className="bg-red-50 border border-red-200 rounded-[10px] p-3 mb-4 flex items-center gap-2">
@@ -251,7 +253,7 @@ export default function ActiveRentalsDbTab() {
                           : r.bondAmount > 0
                             ? `${r.bondAmount}${r.bondWeeks > 0 ? ` (${r.bondWeeks}wk)` : ""}`
                             : "In person"}
-                        {r.bondTarget != null && r.bondTarget > 0 && r.billingState && (
+                        {r.bondTarget != null && r.bondTarget > 0 && (
                           <div className="text-[11px] text-[#9496a8]">
                             Paid ${r.bondPaid} of ${r.bondTarget}
                           </div>
@@ -294,11 +296,9 @@ export default function ActiveRentalsDbTab() {
                           </button>
                           {r.status === "active" && (
                             <>
-                          {r.stripeSubscriptionId && (
-                            <button onClick={() => toggle(r.id, "billing")} className={btn}>
-                              <CreditCard size={12} /> Billing
-                            </button>
-                          )}
+                          <button onClick={() => toggle(r.id, "billing")} className={btn}>
+                            <CreditCard size={12} /> Billing
+                          </button>
                           <button onClick={() => toggle(r.id, "pickup")} className={btn}>
                             <KeyRound size={12} /> Pickup
                           </button>
@@ -351,6 +351,59 @@ export default function ActiveRentalsDbTab() {
           <p className="py-10 text-center text-[#9496a8] text-[14px]">No active weekly rentals yet.</p>
         )}
       </div>
+    </div>
+  )
+}
+
+interface PendingApplication extends IdentityResult {
+  id: string
+  customerName: string
+  customerPhone: string
+  vehicleName: string
+  vehicleRego: string
+  agreedWeeklyRate: number
+  steps: Steps | null
+}
+
+/** Renters part-way through verify → sign → pay. Hidden when there are none. */
+function PendingApplications({ focusId }: { focusId: string | null }) {
+  const [list, setList] = useState<PendingApplication[]>([])
+  const [openId, setOpenId] = useState<string | null>(null)
+
+  useEffect(() => {
+    fetch("/api/rental-payment/agreements?status=pending_payment", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d: { agreements?: PendingApplication[] }) => setList((d.agreements ?? []).filter((a) => a.steps)))
+      .catch(() => {})
+  }, [])
+  useEffect(() => {
+    if (focusId) setOpenId(focusId)
+  }, [focusId])
+
+  if (list.length === 0) return null
+  return (
+    <div className="bg-white border border-[#e8e8f0] rounded-[12px] p-4 mb-6">
+      <p className="text-[13px] font-semibold text-[#1a1a2e]">Applications in progress ({list.length})</p>
+      <p className="text-[12px] text-[#666] mb-2">Not paid yet. Unfinished applications are deleted after 7 days.</p>
+      {list.map((a) => (
+        <div key={a.id} className="border-t border-[#f0f0f8] py-3">
+          <div className="flex flex-wrap justify-between gap-2 text-[13px]">
+            <span>
+              <strong>{a.customerName}</strong> · {a.customerPhone} · {vehicleLabel(a.vehicleName, a.vehicleRego)} · $
+              {a.agreedWeeklyRate}/wk
+            </span>
+            <button
+              onClick={() => setOpenId(openId === a.id ? null : a.id)}
+              className="text-[12px] text-[#7f85f7] hover:underline"
+            >
+              {openId === a.id ? "Hide details" : "All details"}
+            </button>
+          </div>
+          <div className="mt-2">
+            {openId === a.id ? <RentalDetails id={a.id} /> : <ApplicationSteps steps={a.steps!} identity={a} />}
+          </div>
+        </div>
+      ))}
     </div>
   )
 }
@@ -442,7 +495,12 @@ function TrustedRenters({ onChange }: { onChange: () => void }) {
 }
 
 interface RentalDetail {
-  agreement: {
+  steps: Steps | null
+  agreement: IdentityResult & {
+    dob: string | null
+    licenceExpiry: string | null
+    termsUserAgent: string | null
+    agreementHash: string | null
     customerName: string
     customerAddress: string | null
     licenceNumber: string | null
@@ -497,6 +555,7 @@ function RentalDetails({ id }: { id: string }) {
     </a>
   )
   const licence = data.files.filter((f) => f.kind.startsWith("licence_"))
+  const signedPdf = data.files.filter((f) => f.kind === "signed_agreement")
   const Row = ({ k, v }: { k: string; v: React.ReactNode }) => (
     <div className="flex gap-3 py-1 text-[12px]">
       <span className="w-[150px] flex-shrink-0 text-[#9496a8]">{k}</span>
@@ -507,9 +566,16 @@ function RentalDetails({ id }: { id: string }) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <div>
+        {data.steps && (
+          <div className="mb-4">
+            <ApplicationSteps steps={data.steps} identity={a} />
+          </div>
+        )}
         <p className="font-semibold text-[13px] mb-2">Identity & payment</p>
         <Row k="Licence" v={[a.licenceNumber, a.licenceState].filter(Boolean).join(" ") || "—"} />
-        <Row k="Licence images" v={licence.length ? licence.map((f) => fileLink(f.id, f.kind === "licence_front" ? "Front" : "Back")) : "Not uploaded"} />
+        {a.licenceExpiry && <Row k="Licence expiry" v={a.licenceExpiry} />}
+        {a.dob && <Row k="Date of birth" v={a.dob} />}
+        {!data.steps && <Row k="Licence images" v={licence.length ? licence.map((f) => fileLink(f.id, f.kind === "licence_front" ? "Front" : "Back")) : "Not uploaded"} />}
         <Row k="Address" v={a.customerAddress || "—"} />
         <Row k="Licence name" v={a.customerName} />
         <Row
@@ -526,6 +592,13 @@ function RentalDetails({ id }: { id: string }) {
         <Row k="Accepted" v={when(a.termsAcceptedAt)} />
         <Row k="IP address" v={a.termsIp || "—"} />
         <Row k="Typed name" v={a.termsTypedName || "—"} />
+        {a.agreementHash && (
+          <>
+            <Row k="Browser" v={a.termsUserAgent || "—"} />
+            <Row k="SHA-256" v={<span className="break-all">{a.agreementHash}</span>} />
+            <Row k="Signed PDF" v={signedPdf.length ? signedPdf.map((f) => fileLink(f.id, "Open PDF")) : "Not stored"} />
+          </>
+        )}
         <Row k="Terms version" v={a.termsVersion || "—"} />
         {a.termsText && (
           <pre className="mt-2 whitespace-pre-wrap text-[11px] text-[#444] bg-white border border-[#e8e8f0] rounded-[8px] p-2 max-h-[160px] overflow-y-auto">

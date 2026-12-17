@@ -10,7 +10,12 @@ const nextConfig = {
           // Stops other sites framing ours (clickjacking the booking/sign pages).
           { key: "X-Frame-Options", value: "SAMEORIGIN" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
-          { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
+          {
+            key: "Permissions-Policy",
+            value:
+              // Stripe Identity's licence + selfie check runs in Stripe's iframe.
+              'camera=(self "https://js.stripe.com" "https://*.js.stripe.com" "https://verify.stripe.com"), microphone=(), geolocation=()',
+          },
           { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains" },
         ],
       },

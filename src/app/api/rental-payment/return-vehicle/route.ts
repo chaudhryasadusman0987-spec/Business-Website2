@@ -8,11 +8,13 @@ import {
   getRentalEvidence,
   getRentalFile,
   markRentalAgreementReturned,
+  setRentalBilling,
   upsertRentalEvidence,
 } from "@/lib/db"
 import { parseChecklist } from "@/lib/rental-checklist"
 import { generateReturnConfirmationPdf } from "@/lib/rental-evidence-pdf"
 import { stripeClient } from "@/lib/stripe-server"
+import { cancelRentalSubscriptions } from "@/lib/rental-subscription"
 
 export const runtime = "nodejs"
 
@@ -42,11 +44,20 @@ export async function POST(req: Request) {
 
     const stripe = stripeClient()
 
-    if (agreement.stripeSubscriptionId) {
+    // Stop here if Stripe refuses: marking the car returned while the renter
+    // is still being charged weekly would hide it. Saving the return again is safe.
+    if (agreement.stripeCustomerId || agreement.stripeSubscriptionId) {
       try {
-        await stripe.subscriptions.cancel(agreement.stripeSubscriptionId)
+        const cancelled = await cancelRentalSubscriptions(stripe, agreement)
+        if (cancelled > 0 || agreement.stripeSubscriptionId) {
+          await setRentalBilling(agreement.id, { billingState: "cancelled" })
+        }
       } catch (e) {
         console.error("Subscription cancel error:", e)
+        return NextResponse.json(
+          { error: "Stripe couldn't cancel the weekly payments, so the return isn't finished. Please try again." },
+          { status: 502 },
+        )
       }
     }
 

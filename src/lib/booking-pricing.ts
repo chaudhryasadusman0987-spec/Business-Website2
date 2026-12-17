@@ -1,4 +1,5 @@
-import { getNegotiations, getValidBookingLink, type BookingLink } from "@/lib/db"
+import { getNegotiations, type BookingLink } from "@/lib/db"
+import { openBookingLink } from "@/lib/booking-links-server"
 import { isBookable, recommendedBond, type RentalVehicle } from "@/lib/vehicles"
 import { resolveBond, type BondOption } from "@/lib/rental-bond"
 
@@ -16,11 +17,10 @@ export async function priceBooking(
 ): Promise<WeeklyPrice> {
   const listed = vehicle.weeklyRate || 0
   if (opts.bookingToken) {
-    const link = await getValidBookingLink(String(opts.bookingToken))
-    if (!link || link.vehicleId !== vehicle.id) {
-      return { ok: false, error: "This booking link has expired. Please ask us for a new one." }
-    }
-    // An admin-issued link books the car whatever its listing status.
+    const open = await openBookingLink(opts.bookingToken)
+    if (!open.ok) return { ok: false, error: open.error }
+    const { link } = open
+    if (link.vehicleId !== vehicle.id) return { ok: false, error: "This booking link is for a different car." }
     return { ok: true, weekly: link.weeklyRate, listed: listed || link.weeklyRate, link }
   }
   if (!isBookable(vehicle)) return { ok: false, error: "This car can't be booked yet." }

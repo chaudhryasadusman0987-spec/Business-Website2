@@ -9,6 +9,7 @@ import {
 import { sendRentalEmail } from "@/lib/rental-mail"
 import { escapeHtml as esc } from "@/lib/html"
 import { RENTAL_STATEMENT_SUFFIX, stripeClient } from "@/lib/stripe-server"
+import { ITEM_BOND } from "@/lib/rental-subscription"
 import {
   SITE_PHONE,
   SITE_FULL,
@@ -134,6 +135,9 @@ async function sendStripeChargeReminders(): Promise<number> {
       if ((sub.status !== "active" && sub.status !== "trialing") || sub.cancel_at_period_end) continue
       const nextCharge = sub.items.data[0]?.current_period_end
       if (!nextCharge || rental.reminderPeriodEnd === nextCharge) continue
+      // Paused, or this charge is being skipped: nothing will be taken.
+      const pause = sub.pause_collection
+      if (pause && (!pause.resumes_at || pause.resumes_at > nextCharge)) continue
       const msUntil = nextCharge * 1000 - Date.now()
       if (msUntil < REMIND_FROM_MS || msUntil > REMIND_TO_MS) continue
 
@@ -147,7 +151,14 @@ async function sendStripeChargeReminders(): Promise<number> {
         rental.paymentMethod === "au_becs_debit"
           ? `bank account ending ${rental.cardLast4 ?? ""}`
           : `card ending ${rental.cardLast4 ?? ""}`
-      const subject = `Upcoming charge: $${rental.agreedWeeklyRate.toFixed(2)} on ${when} — Pak Oz Rentals`
+      // Rent plus the bond instalment, if there is one.
+      const cents = (bond: boolean) =>
+        sub.items.data
+          .filter((i) => (i.metadata?.kind === ITEM_BOND) === bond)
+          .reduce((n, i) => n + (i.price.unit_amount ?? 0), 0)
+      const bond = cents(true) / 100
+      const total = cents(false) / 100 + bond
+      const subject = `Upcoming charge: $${total.toFixed(2)} on ${when} — Pak Oz Rentals`
       await sendRentalEmail(
         rental.id,
         "charge_reminder",
@@ -166,8 +177,13 @@ async function sendStripeChargeReminders(): Promise<number> {
             <div style="background:#f8f8ff;border-radius:12px;padding:16px;margin:16px 0">
               <p style="font-size:13px;color:#666;margin:0 0 8px">Amount</p>
               <p style="font-size:24px;font-weight:bold;color:#7f85f7;margin:0">
-                $${rental.agreedWeeklyRate.toFixed(2)} AUD
+                $${total.toFixed(2)} AUD
               </p>
+              ${
+                bond > 0
+                  ? `<p style="font-size:12px;color:#666;margin:8px 0 0">$${(total - bond).toFixed(2)} rent + $${bond.toFixed(2)} bond instalment</p>`
+                  : ""
+              }
               <p style="font-size:12px;color:#666;margin:8px 0 0">
                 From your ${esc(method)} · appears on your statement as
                 <strong>${RENTAL_STATEMENT_SUFFIX}</strong>

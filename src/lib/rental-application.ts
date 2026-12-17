@@ -1,6 +1,7 @@
 import type { RentalAgreement } from "@/lib/db"
-import { identityPassed } from "@/lib/rental-identity"
+import { identityMessage, identityPassed } from "@/lib/rental-identity"
 import {
+  brisbaneToday,
   validateEmail,
   validateLicenceExpiry,
   validateMobile,
@@ -35,7 +36,7 @@ export function applicationSteps(r: RentalAgreement): ApplicationSteps {
     ? { state: "done", at: r.identityCheckedAt }
     : idStatus === "mismatch" || idStatus === "requires_input" || idStatus === "rescan"
       ? { state: "failed", at: r.identityCheckedAt }
-      : idStatus === "pending" || idStatus === "processing"
+      : idStatus === "processing"
         ? { state: "waiting", at: r.identityCheckedAt }
         : { state: "todo", at: null }
   // Step 3: the format/fake-pattern check runs at Step 1; the match with the
@@ -67,11 +68,13 @@ export function readyToSign(r: RentalAgreement): boolean {
 }
 
 export function readyToPay(r: RentalAgreement): boolean {
-  return readyToSign(r) && !!r.termsAcceptedAt && !!r.agreementHash
+  return (
+    readyToSign(r) && !!r.termsAcceptedAt && !!r.agreementHash && (r.licenceExpiry ?? "") >= brisbaneToday()
+  )
 }
 
 /** What the renter's browser gets back: their own details + step status. */
-export function applicationView(r: RentalAgreement, identityMessage: string | null = null) {
+export function applicationView(r: RentalAgreement, scanError: string | null = null) {
   const [firstName, ...rest] = r.customerName.split(" ")
   return {
     rentalId: r.id,
@@ -90,7 +93,7 @@ export function applicationView(r: RentalAgreement, identityMessage: string | nu
     },
     weeklyRate: r.agreedWeeklyRate,
     steps: applicationSteps(r),
-    identityMessage,
+    identityMessage: scanError ?? identityMessage(r),
   }
 }
 

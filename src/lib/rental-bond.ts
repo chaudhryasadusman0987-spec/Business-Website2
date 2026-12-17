@@ -62,3 +62,10 @@ export function bondOptionLabel(option: string | null | undefined, amount: numbe
   if (option === "fixed") return `$${amount} (agreed in booking link)`
   return `$${amount} (preset)`
 }
+
+/** "$150.00 of $500.00" — bond paid so far / target, shown on every receipt. */
+export function bondProgress(r: { bondPaid: number; bondTarget: number | null }): string {
+  const money = (n: number) => `$${n.toFixed(2)}`
+  if (r.bondTarget && r.bondTarget > 0) return `${money(r.bondPaid)} of ${money(r.bondTarget)}`
+  return r.bondPaid > 0 ? money(r.bondPaid) : "No bond"
+}

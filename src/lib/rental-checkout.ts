@@ -13,8 +13,10 @@ import { SITE_DOMAIN, SITE_EMAIL, SITE_PHONE } from "@/data/site"
 import { escapeHtml as esc } from "@/lib/html"
 import { RENTAL_STATEMENT_SUFFIX } from "@/lib/stripe-server"
 import { compareNames } from "@/lib/rental-name-check"
-import { bondOptionLabel } from "@/lib/rental-bond"
-import { weeklyBillingEnabled } from "@/lib/rental-flags"
+import { bondOptionLabel, bondProgress } from "@/lib/rental-bond"
+import { autopayEnabled } from "@/lib/rental-flags"
+import { runAfter } from "@/lib/run-after"
+import { createWeeklySubscription } from "@/lib/rental-subscription"
 
 /** metadata.paymentType on the "first week + bond" PaymentIntent. */
 export const RENTAL_INITIAL_PAYMENT = "rental_initial"
@@ -24,6 +26,25 @@ const WEEK = 7 * 24 * 60 * 60
 /** Cents charged today: first week's rent + the chosen bond. */
 export function initialChargeCents(weeklyRate: number, bondAmount: number): number {
   return Math.round((weeklyRate + bondAmount) * 100)
+}
+
+/**
+ * Cancels checkouts that haven't been paid, so a booking link can only ever
+ * take one payment. True = one of them has already been paid.
+ */
+export async function closeUnpaidCheckouts(stripe: Stripe, paymentIntentIds: string[]): Promise<boolean> {
+  let paid = false
+  for (const id of paymentIntentIds) {
+    try {
+      await stripe.paymentIntents.cancel(id)
+    } catch (e) {
+      // Stripe won't cancel one that is paid, clearing or already cancelled.
+      const { status } = await stripe.paymentIntents.retrieve(id)
+      if (status === "succeeded" || status === "processing") paid = true
+      else if (status !== "canceled") throw e
+    }
+  }
+  return paid
 }
 
 export type FinishResult =
@@ -70,7 +91,9 @@ export async function finishRentalPayment(
 
   if (pi.status === "processing") {
     if (await markRentalProcessing(rental.id, pm?.type ?? "au_becs_debit", pm?.id ?? null)) {
-      await sendBookingEmails(rental, { stage: "processing", pm, isBecs, total: pi.amount / 100 })
+      runAfter("Booking emails", () =>
+        sendBookingEmails(rental, { stage: "processing", pm, isBecs, total: pi.amount / 100 }),
+      )
     }
     return { state: "processing" }
   }
@@ -95,73 +118,34 @@ export async function finishRentalPayment(
   // week to clear) — then the first weekly charge is an hour from now.
   const trialEnd = Math.max(paidAt + WEEK, Math.floor(Date.now() / 1000) + 3600)
   const label = `${rental.vehicleName} (${rental.vehicleRego})`
-  const metadata = {
-    rentalId: rental.id,
-    vehicleId: rental.vehicleId,
-    vehicleName: rental.vehicleName,
-    vehicleRego: rental.vehicleRego,
-    customerName: rental.customerName,
-    customerEmail: rental.customerEmail,
-    customerPhone: rental.customerPhone,
-  }
-
   // The card (setup_future_usage: off_session) or BECS mandate is now saved
   // on the customer — make it the default for future charges.
   await stripe.customers.update(rental.stripeCustomerId!, {
     invoice_settings: { default_payment_method: pm.id },
   })
-  const billing = weeklyBillingEnabled()
   // The renter has paid: a Stripe error setting up next week's billing must
   // never stop the booking from activating. Email us to set it up instead.
   let subscription: Stripe.Subscription | null = null
-  if (billing) {
+  if (autopayEnabled()) {
     try {
-      subscription = await startWeeklySubscription(rental, pm)
+      subscription = await createWeeklySubscription(stripe, rental, {
+        paymentMethodId: pm.id,
+        firstChargeAt: trialEnd,
+        key: rental.id,
+      })
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e)
       console.error("Weekly subscription create failed:", rental.id, reason)
       await sendEmail(
         SITE_EMAIL,
-        `⚠️ Weekly billing NOT set up — ${rental.vehicleName} (${rental.vehicleRego}) — ${rental.customerName}`,
+        `⚠️ Weekly auto-payments NOT set up — ${label} — ${rental.customerName}`,
         `<p>The first payment succeeded and the booking is active, but Stripe refused to create the weekly subscription.</p>
 <p><b>Renter:</b> ${esc(rental.customerName)} · ${esc(rental.customerPhone)} · ${esc(rental.customerEmail)}<br>
 <b>Weekly rent:</b> $${rental.agreedWeeklyRate}<br><b>Stripe customer:</b> ${esc(rental.stripeCustomerId ?? "")}<br>
 <b>Error:</b> ${esc(reason)}</p>
-<p>The card / bank mandate is saved on the customer — set up the weekly charge in Stripe. <a href="${adminLink(rental.id)}">Open in /rental-admin</a></p>`,
+<p>The card / bank mandate is saved. <a href="${adminLink(rental.id)}">Open the rental in /rental-admin</a> → Billing → Start weekly auto-payments.</p>`,
       ).catch((err) => console.error("Billing-failure email:", err))
     }
-  }
-  async function startWeeklySubscription(rental: RentalAgreement, pm: Stripe.PaymentMethod) {
-  const price = await withIdempotencyRetry(() =>
-    stripe.prices.create(
-      {
-        unit_amount: Math.round(rental.agreedWeeklyRate * 100),
-        currency: "aud",
-        recurring: { interval: "week" },
-        product_data: {
-          name: `Weekly rent — ${label}`,
-          statement_descriptor: RENTAL_STATEMENT_SUFFIX,
-        },
-      },
-      { idempotencyKey: `rental-price-${rental.id}` },
-    ),
-  )
-  const subscription = await withIdempotencyRetry(() =>
-    stripe.subscriptions.create(
-      {
-        customer: rental.stripeCustomerId!,
-        items: [{ price: price.id, metadata: { kind: "rent" } }],
-        default_payment_method: pm.id,
-        trial_end: trialEnd,
-        // A "trial" here only means "first week already paid" — never cancel
-        // for want of a card, the card is on file.
-        trial_settings: { end_behavior: { missing_payment_method: "create_invoice" } },
-        metadata,
-      },
-      { idempotencyKey: `rental-sub-${rental.id}` },
-    ),
-  )
-  return subscription
   }
 
   const threeDs = charge?.payment_method_details?.card?.three_d_secure ?? null
@@ -182,7 +166,7 @@ export async function finishRentalPayment(
   })
   if (activated) {
     const fresh = (await getRentalAgreement(rental.id)) ?? rental
-    await sendBookingEmails(fresh, {
+    runAfter("Booking emails", () => sendBookingEmails(fresh, {
       stage: "confirmed",
       pm,
       isBecs,
@@ -191,7 +175,7 @@ export async function finishRentalPayment(
       threeDs: threeDs?.result ?? null,
       subscriptionId: subscription?.id,
       weeklyBilling: !!subscription,
-    })
+    }))
     try {
       await appendLead({
         id: rental.id,
@@ -362,6 +346,7 @@ async function sendBookingEmails(
     ["Rego", rental.vehicleRego],
     ["Weekly rent", `${money(rental.agreedWeeklyRate)} / week`],
     ["Bond", rental.bondAmount > 0 ? `${money(rental.bondAmount)} (refundable)` : "No bond"],
+    ...(o.stage === "confirmed" ? ([["Bond paid so far", bondProgress(rental)]] as [string, string][]) : []),
     ["Total today", money(o.total)],
     ["Payment method", methodLabel(o.pm, o.isBecs)],
     ["Status", o.stage === "processing" ? "Direct debit processing (2–3 business days)" : "Paid"],
@@ -388,6 +373,7 @@ async function sendBookingEmails(
         <p><strong>${esc(rental.customerName)}</strong> · ${esc(rental.customerPhone)} · ${esc(rental.customerEmail)}</p>
         ${table([
           ...rows,
+          ...(rental.bookingToken ? ([["Booked with", "Your booking link"]] as [string, string][]) : []),
           ["Bond choice", bondOptionLabel(rental.bondOption, rental.bondAmount)],
           ...(belowRecommended
             ? ([["⚠️ Below recommended", `Recommended bond is ${money(rental.recommendedBond!)}`]] as [string, string][])
@@ -450,19 +436,5 @@ async function sendBookingEmails(
     )
   } catch (e) {
     console.error("Customer booking email:", e)
-  }
-}
-
-/** Retries once when a concurrent request holds the same idempotency key. */
-async function withIdempotencyRetry<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn()
-  } catch (e) {
-    const err = e as { type?: string; statusCode?: number }
-    if (err?.statusCode === 409 || err?.type === "StripeIdempotencyError") {
-      await new Promise((r) => setTimeout(r, 1500))
-      return fn()
-    }
-    throw e
   }
 }

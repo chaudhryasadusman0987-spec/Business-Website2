@@ -9,8 +9,10 @@ function tokens(name: string): string[] {
   return name
     .toLowerCase()
     .normalize("NFKD")
-    .replace(/[^a-z\s'-]/g, " ")
-    .split(/[\s'-]+/)
+    // José = JOSE and O'Brien = OBRIEN: licences often print them plain.
+    .replace(/[\u0300-\u036f'’]/g, "")
+    .replace(/[^a-z\s-]/g, " ")
+    .split(/[\s-]+/)
     .filter(Boolean)
     // Honorifics printed on some cards.
     .filter((t) => !["mr", "mrs", "ms", "miss", "dr"].includes(t))

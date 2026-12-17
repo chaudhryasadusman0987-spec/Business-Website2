@@ -1374,6 +1374,8 @@ export interface RentalAgreement {
   agreementHash: string | null
   createdAt: string | null
   detailsUpdatedAt: string | null
+  /** The admin booking link (/rent/[token]) this was started from. */
+  bookingToken: string | null
 }
 
 export interface IdentityChecks {
@@ -1385,6 +1387,7 @@ export interface IdentityChecks {
 }
 
 interface RentalAgreementRow {
+  booking_token?: string | null
   id: string
   vehicle_id: string
   vehicle_name: string
@@ -1498,6 +1501,7 @@ function toRentalAgreement(r: RentalAgreementRow): RentalAgreement {
     agreementHash: r.agreement_hash ?? null,
     createdAt: r.created_at ? new Date(r.created_at).toISOString() : null,
     detailsUpdatedAt: r.details_updated_at ? new Date(r.details_updated_at).toISOString() : null,
+    bookingToken: r.booking_token ?? null,
   }
 }
 
@@ -1880,7 +1884,7 @@ export function ensureRentalProtectionSchema(): Promise<void> {
 async function migrateRentalProtection(): Promise<void> {
   const db = sql()
   await createRentalAgreementsTable()
-  for (const col of [
+  const columns = [
     "customer_address TEXT",
     "licence_number TEXT",
     "licence_state TEXT",
@@ -1917,11 +1921,14 @@ async function migrateRentalProtection(): Promise<void> {
     "identity_checked_at TIMESTAMPTZ",
     "agreement_hash TEXT",
     "details_updated_at TIMESTAMPTZ",
+    "booking_token TEXT",
     "created_at TIMESTAMPTZ NOT NULL DEFAULT now()",
-  ]) {
-    // Column definitions are the fixed literals above, never user input.
-    await db.query(`ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS ${col}`)
-  }
+  ]
+  // One statement, not one per column: this runs on every cold start, and the
+  // Stripe webhook has to answer quickly. Fixed literals above, never user input.
+  await db.query(
+    `ALTER TABLE rental_agreements ${columns.map((c) => `ADD COLUMN IF NOT EXISTS ${c}`).join(", ")}`,
+  )
   await db`
     CREATE INDEX IF NOT EXISTS rental_agreements_customer_idx
     ON rental_agreements (stripe_customer_id)
@@ -2027,6 +2034,7 @@ export interface PendingRentalInput extends RentalAgreementInput {
   bondOption: string
   recommendedBond: number
   paymentIntentId: string
+  bookingToken: string | null
 }
 
 /**
@@ -2043,7 +2051,7 @@ export async function createPendingRental(input: PendingRentalInput): Promise<vo
       bond_weeks, bond_amount, payment_method, stripe_customer_id,
       stripe_subscription_id, stripe_payment_method_id, status,
       customer_address, licence_number, licence_state, setup_intent_id,
-      bond_option, recommended_bond, payment_intent_id
+      bond_option, recommended_bond, payment_intent_id, booking_token
     ) VALUES (
       ${input.id}, ${input.vehicleId}, ${input.vehicleName}, ${input.vehicleRego},
       ${input.customerName}, ${input.customerEmail}, ${input.customerPhone},
@@ -2052,7 +2060,8 @@ export async function createPendingRental(input: PendingRentalInput): Promise<vo
       '', '', 'pending_payment',
       ${input.customerAddress}, ${input.licenceNumber}, ${input.licenceState},
       ${input.setupIntentId},
-      ${input.bondOption}, ${input.recommendedBond}, ${input.paymentIntentId}
+      ${input.bondOption}, ${input.recommendedBond}, ${input.paymentIntentId},
+      ${input.bookingToken}
     )
   `
 }
@@ -2106,7 +2115,7 @@ export async function activatePendingRental(id: string, a: RentalActivation): Pr
         three_ds_result = ${a.threeDsResult}, three_ds_version = ${a.threeDsVersion},
         three_ds_flow = ${a.threeDsFlow}, cardholder_name = ${a.cardholderName},
         name_check = ${a.nameCheck}, card_brand = ${a.cardBrand}, card_last4 = ${a.cardLast4},
-        billing_state = 'active',
+        billing_state = ${a.stripeSubscriptionId ? "active" : null},
         bond_paid = bond_amount,
         bond_target = GREATEST(COALESCE(recommended_bond, 0), bond_amount)
     WHERE id = ${id} AND status IN ('pending_payment', 'payment_processing')
@@ -2149,20 +2158,37 @@ export async function markRentalPaymentFailed(id: string): Promise<boolean> {
 /**
  * Applications abandoned before payment still hold licence images. Drop them
  * after a week rather than keeping identity documents for people who never
- * rented.
+ * rented. `isUnpaid` asks Stripe first: a booking that was paid while our
+ * webhook was down still says "pending_payment" and must not be deleted.
  */
-export async function purgeAbandonedApplications(): Promise<void> {
+export async function purgeAbandonedApplications(
+  isUnpaid: (r: RentalAgreement) => Promise<boolean>,
+): Promise<void> {
   await ensureRentalProtectionSchema()
-  await sql()`
-    DELETE FROM rental_files WHERE rental_id IN (
-      SELECT id FROM rental_agreements
-      WHERE status IN ('pending_payment', 'payment_failed') AND created_at < now() - INTERVAL '7 days'
-    )
-  `
-  await sql()`
-    DELETE FROM rental_agreements
+  await ensureBookingLinks()
+  // A booking link can be valid for longer than 7 days: keep its progress.
+  const rows = (await sql()`
+    SELECT * FROM rental_agreements r
     WHERE status IN ('pending_payment', 'payment_failed') AND created_at < now() - INTERVAL '7 days'
-  `
+      AND NOT EXISTS (
+        SELECT 1 FROM booking_links l
+        WHERE l.token = r.booking_token AND l.expires_at > now() AND l.cancelled_at IS NULL
+      )
+    ORDER BY created_at LIMIT 20
+  `) as RentalAgreementRow[]
+  for (const row of rows) {
+    const r = toRentalAgreement(row)
+    if (!(await isUnpaid(r).catch(() => false))) {
+      console.error("Old unfinished booking kept — check it in Stripe:", r.id, r.stripeCustomerId)
+      continue
+    }
+    const gone = (await sql()`
+      DELETE FROM rental_agreements
+      WHERE id = ${r.id} AND status IN ('pending_payment', 'payment_failed')
+      RETURNING id
+    `) as { id: string }[]
+    if (gone.length) await sql()`DELETE FROM rental_files WHERE rental_id = ${r.id}`
+  }
 }
 
 export async function getRentalByStripeCustomer(
@@ -2201,6 +2227,7 @@ export async function createApplication(
     vehicleRego: string
     listedWeeklyRate: number
     agreedWeeklyRate: number
+    bookingToken: string | null
   },
 ): Promise<void> {
   await ensureRentalProtectionSchema()
@@ -2210,32 +2237,50 @@ export async function createApplication(
       customer_phone, listed_weekly_rate, agreed_weekly_rate, bond_weeks, bond_amount,
       payment_method, stripe_customer_id, stripe_subscription_id, stripe_payment_method_id,
       status, customer_address, licence_number, licence_state, dob, licence_expiry,
-      details_updated_at
+      details_updated_at, booking_token
     ) VALUES (
       ${input.id}, ${input.vehicleId}, ${input.vehicleName}, ${input.vehicleRego},
       ${input.customerName}, ${input.customerEmail}, ${input.customerPhone},
       ${input.listedWeeklyRate}, ${input.agreedWeeklyRate}, 0, 0,
       '', '', '', '', 'pending_payment', ${input.customerAddress}, ${input.licenceNumber},
-      ${input.licenceState}, ${input.dob}, ${input.licenceExpiry}, now()
+      ${input.licenceState}, ${input.dob}, ${input.licenceExpiry}, now(), ${input.bookingToken}
     )
   `
 }
 
 /**
  * Changing details after signing voids the signature (the signed text names
- * them) — the renter signs again. The identity result is re-checked by the caller.
+ * them) — the renter signs again. Changing anything the licence scan was
+ * checked against puts the result back to "processing" in the same statement,
+ * so an old pass can never cover new details; the caller re-checks it.
+ * `openPaymentIntent` = the unpaid PaymentIntent the caller has just cancelled.
  */
-export async function updateApplicationDetails(id: string, d: ApplicationDetails): Promise<boolean> {
+export async function updateApplicationDetails(
+  id: string,
+  d: ApplicationDetails,
+  openPaymentIntent: string,
+): Promise<boolean> {
   await ensureRentalProtectionSchema()
   const rows = (await sql()`
     UPDATE rental_agreements SET
+      identity_status = CASE
+        WHEN (customer_name, dob, licence_state, licence_number, licence_expiry) IS NOT DISTINCT FROM
+             (${d.customerName}, ${d.dob}, ${d.licenceState}, ${d.licenceNumber}, ${d.licenceExpiry})
+        THEN identity_status
+        WHEN COALESCE(identity_session_id, '') = '' THEN NULL
+        ELSE 'processing' END,
+      identity_checks = CASE
+        WHEN (customer_name, dob, licence_state, licence_number, licence_expiry) IS NOT DISTINCT FROM
+             (${d.customerName}, ${d.dob}, ${d.licenceState}, ${d.licenceNumber}, ${d.licenceExpiry})
+        THEN identity_checks ELSE NULL END,
       customer_name = ${d.customerName}, customer_email = ${d.customerEmail},
       customer_phone = ${d.customerPhone}, customer_address = ${d.customerAddress},
       dob = ${d.dob}, licence_state = ${d.licenceState}, licence_number = ${d.licenceNumber},
-      licence_expiry = ${d.licenceExpiry}, details_updated_at = now(),
+      licence_expiry = ${d.licenceExpiry}, details_updated_at = now(), payment_intent_id = NULL,
       terms_text = NULL, terms_accepted_at = NULL, terms_typed_name = NULL,
       terms_ip = NULL, terms_user_agent = NULL, terms_version = NULL, agreement_hash = NULL
-    WHERE id = ${id} AND status = 'pending_payment' AND COALESCE(payment_intent_id, '') = ''
+    WHERE id = ${id} AND status = 'pending_payment'
+      AND COALESCE(payment_intent_id, '') = ${openPaymentIntent}
     RETURNING id
   `) as { id: string }[]
   return rows.length > 0
@@ -2251,21 +2296,22 @@ export async function setIdentitySession(id: string, sessionId: string): Promise
   `
 }
 
+/** `r` = the application as it was when its details were compared with the scan. */
 export async function setIdentityResult(
-  id: string,
-  sessionId: string,
+  r: RentalAgreement,
   status: string,
   checks: IdentityChecks | null,
 ): Promise<void> {
   await ensureRentalProtectionSchema()
-  // Only for the session currently attached — a stale webhook for an
-  // abandoned session must not overwrite the newer one's result.
+  // Only for the session and the details that were actually compared: a stale
+  // webhook, or details edited while Stripe was answering, must not count.
   await sql()`
     UPDATE rental_agreements
     SET identity_status = ${status},
         identity_checks = ${checks ? JSON.stringify(checks) : null},
         identity_checked_at = now()
-    WHERE id = ${id} AND identity_session_id = ${sessionId}
+    WHERE id = ${r.id} AND identity_session_id = ${r.identitySessionId}
+      AND date_trunc('milliseconds', details_updated_at) IS NOT DISTINCT FROM ${r.detailsUpdatedAt}::timestamptz
       AND COALESCE(identity_status, '') <> 'manual_approved'
   `
 }
@@ -2281,8 +2327,9 @@ export async function approveIdentityManually(id: string): Promise<boolean> {
   return rows.length > 0
 }
 
+/** False if the application (or the details the text was built from) changed meanwhile. */
 export async function recordSignature(
-  id: string,
+  r: RentalAgreement,
   sig: { version: string; text: string; hash: string; typedName: string; ip: string | null; userAgent: string },
 ): Promise<boolean> {
   await ensureRentalProtectionSchema()
@@ -2291,13 +2338,14 @@ export async function recordSignature(
     SET terms_version = ${sig.version}, terms_text = ${sig.text}, agreement_hash = ${sig.hash},
         terms_typed_name = ${sig.typedName}, terms_ip = ${sig.ip},
         terms_user_agent = ${sig.userAgent}, terms_accepted_at = now()
-    WHERE id = ${id} AND status = 'pending_payment'
+    WHERE id = ${r.id} AND status = 'pending_payment'
+      AND date_trunc('milliseconds', details_updated_at) IS NOT DISTINCT FROM ${r.detailsUpdatedAt}::timestamptz
     RETURNING id
   `) as { id: string }[]
   return rows.length > 0
 }
 
-/** Step 5: the Stripe customer + PaymentIntent for today's total. */
+/** Step 5: the Stripe customer + PaymentIntent for today's total. False if the signature was voided. */
 export async function attachCheckout(
   id: string,
   c: {
@@ -2317,7 +2365,7 @@ export async function attachCheckout(
         bond_option = ${c.bondOption}, bond_amount = ${c.bondAmount},
         recommended_bond = ${c.recommendedBond}, listed_weekly_rate = ${c.listedWeeklyRate},
         agreed_weekly_rate = ${c.agreedWeeklyRate}
-    WHERE id = ${id} AND status = 'pending_payment'
+    WHERE id = ${id} AND status = 'pending_payment' AND agreement_hash IS NOT NULL
     RETURNING id
   `) as { id: string }[]
   return rows.length > 0
@@ -2352,8 +2400,12 @@ export interface BookingLink {
   bondFixed: number | null
   customerName: string | null
   customerPhone: string | null
+  customerEmail: string | null
   expiresAt: string
   createdAt: string
+  /** First time a customer (not a logged-in admin) opened it. */
+  openedAt: string | null
+  cancelledAt: string | null
 }
 
 interface BookingLinkRow {
@@ -2364,8 +2416,11 @@ interface BookingLinkRow {
   bond_fixed: string | number | null
   customer_name: string | null
   customer_phone: string | null
+  customer_email?: string | null
   expires_at: string | Date
   created_at: string | Date
+  opened_at?: string | Date | null
+  cancelled_at?: string | Date | null
 }
 
 let bookingLinksReady: Promise<void> | null = null
@@ -2384,6 +2439,12 @@ function ensureBookingLinks(): Promise<void> {
         created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
       )
     `
+    await sql()`
+      ALTER TABLE booking_links
+        ADD COLUMN IF NOT EXISTS customer_email TEXT,
+        ADD COLUMN IF NOT EXISTS opened_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ
+    `
   })().catch((e) => {
     bookingLinksReady = null
     throw e
@@ -2400,51 +2461,89 @@ function toBookingLink(r: BookingLinkRow): BookingLink {
     bondFixed: r.bond_fixed == null ? null : Number(r.bond_fixed),
     customerName: r.customer_name,
     customerPhone: r.customer_phone,
+    customerEmail: r.customer_email ?? null,
     expiresAt: new Date(r.expires_at).toISOString(),
     createdAt: new Date(r.created_at).toISOString(),
+    openedAt: r.opened_at ? new Date(r.opened_at).toISOString() : null,
+    cancelledAt: r.cancelled_at ? new Date(r.cancelled_at).toISOString() : null,
   }
 }
 
 export async function createBookingLink(
-  input: Omit<BookingLink, "token" | "createdAt" | "expiresAt"> & { days: number },
+  input: Omit<BookingLink, "token" | "createdAt" | "expiresAt" | "openedAt" | "cancelledAt"> & { days: number },
 ): Promise<BookingLink> {
   await ensureBookingLinks()
   // 24 random bytes, URL-safe: the token is the only credential for the price.
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(24))).toString("base64url")
   const rows = (await sql()`
     INSERT INTO booking_links
-      (token, vehicle_id, weekly_rate, bond_mode, bond_fixed, customer_name, customer_phone, expires_at)
+      (token, vehicle_id, weekly_rate, bond_mode, bond_fixed, customer_name, customer_phone, customer_email, expires_at)
     VALUES (
       ${token}, ${input.vehicleId}, ${input.weeklyRate}, ${input.bondMode}, ${input.bondFixed},
-      ${input.customerName}, ${input.customerPhone}, now() + make_interval(days => ${input.days})
+      ${input.customerName}, ${input.customerPhone}, ${input.customerEmail}, now() + make_interval(days => ${input.days})
     )
     RETURNING *
   `) as BookingLinkRow[]
   return toBookingLink(rows[0])
 }
 
-/** A link that exists and hasn't expired, or null. */
-export async function getValidBookingLink(token: string): Promise<BookingLink | null> {
+/**
+ * The link as stored, whatever its state. Whether it can still be used is
+ * decided in one place: openBookingLink() in lib/booking-links-server.ts.
+ */
+export async function getBookingLink(token: string): Promise<BookingLink | null> {
   if (!token || token.length > 100) return null
   await ensureBookingLinks()
-  const rows = (await sql()`
-    SELECT * FROM booking_links WHERE token = ${token} AND expires_at > now()
-  `) as BookingLinkRow[]
+  const rows = (await sql()`SELECT * FROM booking_links WHERE token = ${token}`) as BookingLinkRow[]
   return rows[0] ? toBookingLink(rows[0]) : null
 }
 
-export async function listBookingLinks(vehicleId: string): Promise<BookingLink[]> {
+/** Newest first, for the admin list. */
+export async function listBookingLinks(): Promise<BookingLink[]> {
   await ensureBookingLinks()
   const rows = (await sql()`
-    SELECT * FROM booking_links WHERE vehicle_id = ${vehicleId} AND expires_at > now()
-    ORDER BY created_at DESC
+    SELECT * FROM booking_links ORDER BY created_at DESC LIMIT 200
   `) as BookingLinkRow[]
   return rows.map(toBookingLink)
 }
 
-export async function deleteBookingLink(token: string): Promise<void> {
+/** Bookings started from these links, newest first. */
+export async function getRentalsForLinks(tokens: string[]): Promise<RentalAgreement[]> {
+  if (!tokens.length) return []
+  await ensureRentalProtectionSchema()
+  const rows = (await sql()`
+    SELECT * FROM rental_agreements WHERE booking_token = ANY(${tokens}) ORDER BY created_at DESC
+  `) as RentalAgreementRow[]
+  return rows.map(toRentalAgreement)
+}
+
+/** Returns the link the first time a customer opens it, else null. */
+export async function markBookingLinkOpened(token: string): Promise<BookingLink | null> {
+  if (!token || token.length > 100) return null
   await ensureBookingLinks()
-  await sql()`DELETE FROM booking_links WHERE token = ${token}`
+  const rows = (await sql()`
+    UPDATE booking_links SET opened_at = now()
+    WHERE token = ${token} AND opened_at IS NULL AND cancelled_at IS NULL AND expires_at > now()
+    RETURNING *
+  `) as BookingLinkRow[]
+  return rows[0] ? toBookingLink(rows[0]) : null
+}
+
+export async function setBookingLinkEmail(token: string, email: string): Promise<void> {
+  await ensureBookingLinks()
+  await sql()`UPDATE booking_links SET customer_email = ${email} WHERE token = ${token}`
+}
+
+/** Kept (not deleted) so the admin list still shows what happened to it. */
+export async function cancelBookingLink(token: string): Promise<void> {
+  await ensureBookingLinks()
+  await sql()`UPDATE booking_links SET cancelled_at = COALESCE(cancelled_at, now()) WHERE token = ${token}`
+}
+
+/** Bank transfers without licence verification insert the rental directly. */
+export async function setRentalBookingToken(id: string, token: string): Promise<void> {
+  await ensureRentalProtectionSchema()
+  await sql()`UPDATE rental_agreements SET booking_token = ${token} WHERE id = ${id}`
 }
 
 /* ── Weekly billing ── */
@@ -2459,19 +2558,45 @@ export async function getRentalBySubscription(subscriptionId: string): Promise<R
 
 export async function updateBondPlan(
   id: string,
-  p: { target: number; paid: number; instalment: number },
-): Promise<void> {
+  p: { target: number; paid: number; instalment: number; paidWas: number },
+): Promise<boolean> {
   await ensureRentalProtectionSchema()
-  await sql()`
+  // `paidWas` = the bond paid the admin was looking at. If a weekly charge has
+  // added an instalment since, saving would wipe it — return false instead.
+  const rows = (await sql()`
     UPDATE rental_agreements
     SET bond_target = ${p.target}, bond_paid = ${p.paid}, bond_instalment = ${p.instalment}
-    WHERE id = ${id}
-  `
+    WHERE id = ${id} AND COALESCE(bond_paid, 0) = ${p.paidWas}
+    RETURNING id
+  `) as { id: string }[]
+  return rows.length > 0
+}
+
+/**
+ * Links a newly started subscription to an active rental, only if the rental
+ * still has the subscription id it had when we started (`previous`, "" = none).
+ * False means someone else linked one first.
+ */
+export async function linkRentalSubscription(
+  id: string,
+  previous: string,
+  subscriptionId: string,
+): Promise<boolean> {
+  await ensureRentalProtectionSchema()
+  const rows = (await sql()`
+    UPDATE rental_agreements
+    SET stripe_subscription_id = ${subscriptionId}, billing_state = 'active'
+    WHERE id = ${id} AND status = 'active'
+      AND COALESCE(stripe_subscription_id, '') IN (${previous}, ${subscriptionId})
+    RETURNING id
+  `) as { id: string }[]
+  return rows.length > 0
 }
 
 /**
  * Records a paid weekly invoice and adds its bond instalment to bond_paid,
- * in one statement. Returns false if this invoice was already recorded.
+ * in one statement. `stillUnpaid` is another weekly invoice the renter still
+ * owes, which keeps the rental overdue. Returns false if already recorded.
  */
 export async function recordRentalInvoice(
   rentalId: string,
@@ -2479,6 +2604,7 @@ export async function recordRentalInvoice(
   rent: number,
   bond: number,
   total: number,
+  stillUnpaid: { invoiceId: string; url: string | null; since: Date } | null = null,
 ): Promise<boolean> {
   await ensureRentalProtectionSchema()
   const rows = (await sql()`
@@ -2490,7 +2616,9 @@ export async function recordRentalInvoice(
     )
     UPDATE rental_agreements
     SET bond_paid = COALESCE(bond_paid, 0) + ${bond},
-        overdue_since = NULL, overdue_invoice_id = NULL, overdue_invoice_url = NULL
+        overdue_since = ${stillUnpaid?.since.toISOString() ?? null},
+        overdue_invoice_id = ${stillUnpaid?.invoiceId ?? null},
+        overdue_invoice_url = ${stillUnpaid?.url ?? null}
     WHERE id = ${rentalId} AND EXISTS (SELECT 1 FROM ins)
     RETURNING id
   `) as { id: string }[]
@@ -2500,13 +2628,15 @@ export async function recordRentalInvoice(
 /**
  * Marks a rental overdue for an unpaid weekly invoice. Returns true the first
  * time a given invoice fails (so the renter is emailed once per invoice, not
- * on every automatic retry).
+ * on every automatic retry). A retry of an older invoice while a newer one is
+ * also unpaid changes nothing, so two unpaid weeks don't re-send each other's emails.
  */
 export async function markRentalOverdue(
   id: string,
   invoiceId: string,
   url: string | null,
   since: Date,
+  isRetry: boolean,
 ): Promise<boolean> {
   await ensureRentalProtectionSchema()
   const rows = (await sql()`
@@ -2514,6 +2644,7 @@ export async function markRentalOverdue(
     SET overdue_since = COALESCE(overdue_since, ${since.toISOString()}),
         overdue_invoice_id = ${invoiceId}, overdue_invoice_url = ${url}
     WHERE id = ${id} AND overdue_invoice_id IS DISTINCT FROM ${invoiceId}
+      AND (overdue_since IS NULL OR ${!isRetry})
     RETURNING id
   `) as { id: string }[]
   return rows.length > 0
