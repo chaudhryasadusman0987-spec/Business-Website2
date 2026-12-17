@@ -35,9 +35,10 @@ import {
   BANK_PAYID,
   SITE_PHONE,
 } from "@/data/site"
-import { RENTAL_KEY_TERMS } from "@/lib/rental-terms"
+import { RENTAL_KEY_TERMS, chargeConsentSentence } from "@/lib/rental-terms"
 import { DEFAULT_INSURANCE_EXCESS, formatExcessShort } from "@/lib/insurance-excess"
 import { compressImage } from "@/lib/compressImage"
+import { checkRent, type RentRange } from "@/lib/rental-rent"
 import { bondChoices, resolveBond, type BondOption } from "@/lib/rental-bond"
 import { recommendedBond as vehicleRecommendedBond } from "@/lib/vehicles"
 // The /pure entry: the main "@stripe/stripe-js" entry injects stripe.js as a
@@ -119,7 +120,10 @@ interface CheckoutInfo {
   weeklyRate: number
   bondAmount: number
   totalToday: number
-  consentSentence: string
+  /** Weekday the weekly charge falls on. */
+  weekday: string
+  /** What the renter may change the rent to, or null when we already set it. */
+  rentRange: RentRange | null
   termsVersion: string
 }
 
@@ -265,6 +269,8 @@ export default function VehicleModal({
   const [paidStatus, setPaidStatus] = useState<"active" | "processing" | null>(null)
   const [setupClientSecret, setSetupClientSecret] = useState("")
   const [checkout, setCheckout] = useState<CheckoutInfo | null>(null)
+  // Weekly rent the renter entered with "Change amount" (card / BECS).
+  const [customRent, setCustomRent] = useState<number | null>(null)
   const [setupLoading, setSetupLoading] = useState(false)
   const [setupError, setSetupError] = useState("")
 
@@ -305,6 +311,7 @@ export default function VehicleModal({
     setPaidStatus(null)
     setSetupClientSecret("")
     setCheckout(null)
+    setCustomRent(null)
     setSetupLoading(false)
     setSetupError("")
   }, [vehicle?.id, initialView, bookingLink])
@@ -422,7 +429,8 @@ export default function VehicleModal({
   // What the customer actually transfers up front. A vehicle with no published
   // rate falls back to 0, which the payment step renders as "TBC" rather than
   // asking anyone to deposit $0.00.
-  const weekly = v.weeklyRate || 0
+  // A saved application keeps the rent it was started (and signed) at.
+  const weekly = app?.weeklyRate ?? (v.weeklyRate || 0)
   // Bank transfer's bond: 2 weeks' rent, or the amount a booking link locks in.
   const fixedBond = bookingLink?.bondMode === "fixed" ? Math.max(0, bookingLink.bondFixed ?? 0) : null
   const bond = fixedBond ?? weekly * 2
@@ -431,8 +439,7 @@ export default function VehicleModal({
 
   // A negotiated rate approved by the owner replaces the listed rate for the
   // card / direct-debit subscription flow.
-  // A saved application keeps the rent it was started (and signed) at.
-  const effectiveWeekly = app?.weeklyRate ?? approvedPrice ?? weekly
+  const effectiveWeekly = app?.weeklyRate ?? customRent ?? approvedPrice ?? weekly
   // Bond options from the car's recommended bond. The server re-prices the
   // same choice itself; these figures are only for display.
   const recommendedBond = vehicleRecommendedBond(v)
@@ -759,6 +766,7 @@ export default function VehicleModal({
                 // looked up by id, never a rate sent from here.
                 negotiationId: readOfferId(v.id),
                 bookingToken: bookingLink?.token,
+                weeklyRent: customRent ?? undefined,
               }),
           bondOption,
           bondCustomAmount: bondOption === "custom" ? bondCustom.trim() : undefined,
@@ -797,7 +805,8 @@ export default function VehicleModal({
         weeklyRate: Number(data.weeklyRate),
         bondAmount: Number(data.bondAmount),
         totalToday: Number(data.totalToday),
-        consentSentence: data.consentSentence,
+        weekday: String(data.weekday),
+        rentRange: data.rentRange ?? null,
         termsVersion: data.termsVersion,
       })
       setPayMethod("card-pay")
@@ -2089,6 +2098,21 @@ export default function VehicleModal({
                     } catch {}
                   }}
                   onBack={() => setPayMethod("card-bond")}
+                  onRentChanged={(c) => {
+                    setCustomRent(c.weeklyRate)
+                    setCheckout(c)
+                  }}
+                  onSignAgain={async () => {
+                    // The agreement states the rent: read and sign the new one.
+                    await refreshApp()
+                    setCheckout(null)
+                    setPayMethod(null)
+                    setAgreement(null)
+                    setScrolledToEnd(false)
+                    setSignAgreed(false)
+                    setSignError("")
+                    setView("sign")
+                  }}
                 />
               </Elements>
             )}
@@ -2478,6 +2502,8 @@ function StripeSetupForm({
   checkout,
   onSuccess,
   onBack,
+  onRentChanged,
+  onSignAgain,
 }: {
   /** Legacy flow: the typed-name signature happens here (no separate Sign step). */
   signHere: boolean
@@ -2486,6 +2512,9 @@ function StripeSetupForm({
   checkout: CheckoutInfo
   onSuccess: (status: "active" | "processing") => void
   onBack: () => void
+  onRentChanged: (c: CheckoutInfo) => void
+  /** Verification mode: the rent changed, so the agreement must be signed again. */
+  onSignAgain: () => Promise<void>
 }) {
   const stripe = useStripe()
   const elements = useElements()
@@ -2504,8 +2533,56 @@ function StripeSetupForm({
   const [paid, setPaid] = useState(false)
 
   const fmt = (n: number) => `$${n.toFixed(2)}`
-  const { weeklyRate, bondAmount, totalToday } = checkout
+  const { bondAmount, rentRange } = checkout
   const isBecs = methodType === "au_becs_debit"
+
+  // "Change amount": null = closed. The summary follows what is being typed;
+  // nothing is charged at it until the server has accepted it.
+  const [rentDraft, setRentDraft] = useState<string | null>(null)
+  const [rentBusy, setRentBusy] = useState(false)
+  const [rentError, setRentError] = useState("")
+  const draft = rentDraft != null && rentRange ? checkRent(rentRange, rentDraft) : null
+  const weeklyRate = draft?.ok ? draft.amount : checkout.weeklyRate
+  const totalToday = weeklyRate + bondAmount
+
+  const saveRent = async (amount: number) => {
+    if (amount === checkout.weeklyRate) {
+      setRentDraft(null)
+      return
+    }
+    setRentBusy(true)
+    setRentError("")
+    try {
+      const res = await fetch("/api/rental-payment/change-rent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rentalId: checkout.rentalId,
+          paymentIntentId: checkout.paymentIntentId,
+          weeklyRent: amount,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setRentError(data.error || "Could not change the amount. Please try again.")
+        return
+      }
+      if (data.resign) {
+        await onSignAgain()
+        return
+      }
+      // They agreed to the old amount, so they tick the box again.
+      setConsent(false)
+      setError("")
+      setRentDraft(null)
+      onRentChanged({ ...checkout, weeklyRate: data.weeklyRate, totalToday: data.totalToday })
+      await elements?.fetchUpdates()
+    } catch {
+      setRentError("Could not change the amount. Please check your connection and try again.")
+    } finally {
+      setRentBusy(false)
+    }
+  }
 
   const handlePay = async () => {
     if (!stripe || !elements) return
@@ -2643,9 +2720,93 @@ function StripeSetupForm({
         </p>
         <div className="space-y-2">
           <div className="flex justify-between text-[13px]">
-            <span className="text-muted">1 week rent (today)</span>
+            <span className="text-muted">
+              1 week rent (today)
+              {rentRange && rentDraft == null && (
+                <button
+                  type="button"
+                  disabled={processing || paid}
+                  onClick={() => {
+                    setRentError("")
+                    setRentDraft(String(Math.floor(checkout.weeklyRate)))
+                  }}
+                  className="ml-2 text-accent underline font-medium disabled:opacity-40"
+                >
+                  Change amount
+                </button>
+              )}
+            </span>
             <span className="font-semibold text-[#1a1a2e]">{fmt(weeklyRate)}</span>
           </div>
+          {rentRange && rentDraft != null && (
+            <form
+              className="bg-white border border-line rounded-[10px] p-3 on-light"
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (draft?.ok) saveRent(draft.amount)
+              }}
+            >
+              <label htmlFor="agreedRent" className="block text-[13px] font-semibold text-[#1a1a2e] mb-1.5">
+                Weekly rent agreed with Pak Oz
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[15px] font-semibold text-[#1a1a2e]">$</span>
+                <input
+                  id="agreedRent"
+                  type="number"
+                  inputMode="numeric"
+                  step={1}
+                  min={rentRange.min}
+                  max={rentRange.max}
+                  autoFocus
+                  value={rentDraft}
+                  disabled={rentBusy}
+                  onChange={(e) => {
+                    setRentDraft(e.target.value)
+                    setRentError("")
+                  }}
+                  aria-describedby="agreedRentNote"
+                  aria-invalid={draft?.ok === false}
+                  className="w-[110px] border border-line rounded-input h-11 px-3 text-[15px] focus:border-brand-primary outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={rentBusy || !draft?.ok}
+                  className="bg-brand-primary text-white rounded-btn h-11 px-4 font-semibold text-[13px] hover:bg-brand-hover disabled:bg-[#b0bec5]"
+                >
+                  {rentBusy ? "Updating..." : "Use this amount"}
+                </button>
+                <button
+                  type="button"
+                  disabled={rentBusy}
+                  onClick={() => setRentDraft(null)}
+                  className="text-[13px] text-muted underline h-11 px-1"
+                >
+                  Cancel
+                </button>
+              </div>
+              {(rentError || draft?.ok === false) && (
+                <p role="alert" className="text-red-600 text-[12px] font-medium mt-2">
+                  {rentError || (draft?.ok === false ? draft.error : "")}
+                </p>
+              )}
+              <p id="agreedRentNote" className="text-[12px] text-[#1a1a2e] mt-2">
+                Only change this if you&apos;ve agreed a different price with us. Bookings with an unagreed price will
+                be cancelled and refunded.
+                {!signHere && " You'll sign the updated agreement before you pay."}
+              </p>
+              {checkout.weeklyRate !== rentRange.max && (
+                <button
+                  type="button"
+                  disabled={rentBusy}
+                  onClick={() => saveRent(rentRange.max)}
+                  className="text-[12px] text-accent underline mt-2"
+                >
+                  Go back to the website price ({fmt(rentRange.max)})
+                </button>
+              )}
+            </form>
+          )}
           <div className="flex justify-between text-[13px]">
             <span className="text-muted">
               Bond
@@ -2723,7 +2884,7 @@ function StripeSetupForm({
             className="mt-1 flex-shrink-0 accent-[#7f85f7] w-4 h-4"
           />
           <span className="text-[13px] text-[#1a1a2e] font-medium leading-relaxed">
-            {checkout.consentSentence}{" "}
+            {chargeConsentSentence(weeklyRate, checkout.weekday)}{" "}
             <a href="/rental-terms" target="_blank" className="text-accent underline">
               Read the rental terms
             </a>
@@ -2775,7 +2936,7 @@ function StripeSetupForm({
         <button
           type="button"
           onClick={handlePay}
-          disabled={processing || paid || !stripe || !consent}
+          disabled={processing || paid || !stripe || !consent || rentDraft != null}
           className="flex-[2] bg-brand-primary text-white rounded-btn h-12 font-semibold text-[15px] hover:bg-brand-hover disabled:bg-[#b0bec5] transition-all flex items-center justify-center gap-2"
         >
           {processing ? (
@@ -2784,7 +2945,7 @@ function StripeSetupForm({
               Processing...
             </>
           ) : (
-            <>🔒 Pay {fmt(totalToday)} AUD</>
+            <>{rentDraft != null ? "Confirm the weekly rent first" : `🔒 Pay ${fmt(totalToday)} AUD`}</>
           )}
         </button>
       </div>

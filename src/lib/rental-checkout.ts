@@ -14,6 +14,7 @@ import { escapeHtml as esc } from "@/lib/html"
 import { RENTAL_STATEMENT_SUFFIX } from "@/lib/stripe-server"
 import { compareNames } from "@/lib/rental-name-check"
 import { bondOptionLabel, bondProgress } from "@/lib/rental-bond"
+import { rentChangeWarning } from "@/lib/rental-rent"
 import { autopayEnabled } from "@/lib/rental-flags"
 import { runAfter } from "@/lib/run-after"
 import { createWeeklySubscription } from "@/lib/rental-subscription"
@@ -355,15 +356,22 @@ async function sendBookingEmails(
   const label = `${rental.vehicleName} (${rental.vehicleRego})`
 
   // ── To us ──
+  const rentWarning = rentChangeWarning(rental)
   try {
     await sendEmail(
       SITE_EMAIL,
       `${processing ? "⏳ DIRECT DEBIT PROCESSING" : "✅ RENTAL PAID"} — ${label} — ${rental.customerName}` +
+        (rentWarning ? " — ⚠️ CUSTOM RENT" : "") +
         (o.nameCheck === "mismatch" ? " — ⚠️ NAME MISMATCH" : ""),
       shell(
         processing ? "#b26a00" : "#0f6e56",
         processing ? "⏳ Direct debit processing" : "✅ Rental paid",
         `${
+          rentWarning
+            ? `<div style="background:#fff3cd;border-left:4px solid #f0ad4e;padding:12px;margin-bottom:12px">
+                <strong style="color:#856404">⚠️ ${esc(rentWarning)}</strong></div>`
+            : ""
+        }${
           o.nameCheck === "mismatch"
             ? `<div style="background:#fdecea;border-left:4px solid #c62828;padding:12px;margin-bottom:12px">
                 <strong style="color:#c62828">⚠️ Name mismatch – verify before handover.</strong><br/>

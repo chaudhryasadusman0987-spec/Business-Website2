@@ -107,6 +107,8 @@ function coerceVehicle(v: Record<string, unknown>): VehicleInput {
     weeklyRate: num(v.weeklyRate),
     bond: num(v.bond),
     bondAmount: v.bondAmount === "" || v.bondAmount == null ? null : num(v.bondAmount),
+    // 0 or blank = automatic (80% of the weekly rent).
+    minWeeklyRent: num(v.minWeeklyRent) > 0 ? Math.ceil(num(v.minWeeklyRent)) : null,
     // Blank / 0 is stored as the default (see excessOrDefault in db.ts).
     insuranceExcess: num(v.insuranceExcess),
     status: parseVehicleStatus(v.status),

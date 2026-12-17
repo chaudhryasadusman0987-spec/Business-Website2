@@ -31,6 +31,7 @@ interface Agreement {
   customerPhone: string
   listedWeeklyRate: number
   agreedWeeklyRate: number
+  rentChangedAt: string | null
   bondWeeks: number
   bondAmount: number
   paymentMethod: string
@@ -246,6 +247,7 @@ export default function ActiveRentalsDbTab() {
                       </td>
                       <td className="px-5 py-4 font-semibold text-[14px] text-[#1a1a2e]">
                         ${r.agreedWeeklyRate}/wk
+                        <CustomRent r={r} />
                       </td>
                       <td className="px-5 py-4 text-[13px] text-[#666]">
                         {r.bondOption
@@ -355,13 +357,28 @@ export default function ActiveRentalsDbTab() {
   )
 }
 
+/** Shown when the rent isn't the website price, whoever changed it. */
+function CustomRent({ r }: { r: { listedWeeklyRate: number; agreedWeeklyRate: number; rentChangedAt: string | null } }) {
+  if (!(r.listedWeeklyRate > 0) || r.listedWeeklyRate === r.agreedWeeklyRate) return null
+  return (
+    <div className="mt-1 text-[11px] font-semibold">
+      <span className="inline-block bg-[#fff8e1] border border-[#f0c040] text-[#7d5a00] rounded-[6px] px-2 py-0.5">
+        Custom rent: ${r.agreedWeeklyRate} (website ${r.listedWeeklyRate})
+      </span>
+      {r.rentChangedAt && <div className="text-[#b45a00] mt-0.5">Changed by customer. Check this was agreed.</div>}
+    </div>
+  )
+}
+
 interface PendingApplication extends IdentityResult {
   id: string
   customerName: string
   customerPhone: string
   vehicleName: string
   vehicleRego: string
+  listedWeeklyRate: number
   agreedWeeklyRate: number
+  rentChangedAt: string | null
   steps: Steps | null
 }
 
@@ -391,6 +408,7 @@ function PendingApplications({ focusId }: { focusId: string | null }) {
             <span>
               <strong>{a.customerName}</strong> · {a.customerPhone} · {vehicleLabel(a.vehicleName, a.vehicleRego)} · $
               {a.agreedWeeklyRate}/wk
+              <CustomRent r={a} />
             </span>
             <button
               onClick={() => setOpenId(openId === a.id ? null : a.id)}

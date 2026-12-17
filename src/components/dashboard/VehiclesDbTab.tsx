@@ -26,6 +26,7 @@ import {
   type RentalVehicle,
   type VehicleInput,
 } from "@/lib/vehicles"
+import { minWeeklyRent } from "@/lib/rental-rent"
 import { getColourHex } from "@/lib/colourHex"
 import ImageInput from "./ImageInput"
 import GalleryInput from "./GalleryInput"
@@ -67,6 +68,7 @@ function toInput(v: RentalVehicle): VehicleInput {
     weeklyRate: v.weeklyRate,
     bond: v.bond,
     bondAmount: v.bondAmount,
+    minWeeklyRent: v.minWeeklyRent,
     insuranceExcess: v.insuranceExcess,
     status: v.status,
     sortOrder: v.sortOrder,
@@ -434,6 +436,13 @@ function VehicleFields({
             w="w-[110px]"
           />
         </Labeled>
+        <Labeled label="Minimum weekly rent ($)">
+          <Num
+            value={v.minWeeklyRent ?? (v.weeklyRate > 0 ? minWeeklyRent({}, v.weeklyRate) : 0)}
+            onChange={(min) => onChange({ minWeeklyRent: min })}
+            w="w-[110px]"
+          />
+        </Labeled>
         <Labeled label="Bond ($)">
           <Num value={v.bond} onChange={(bond) => onChange({ bond })} w="w-[110px]" />
         </Labeled>
@@ -486,7 +495,9 @@ function VehicleFields({
       <p className="text-[11px] text-[#9496a8] -mt-2">
         Leave the weekly rent at 0 and the site shows &ldquo;Ask us&rdquo;
         instead of a price. Lower &ldquo;Order&rdquo; numbers appear first in
-        the fleet.
+        the fleet. Customers who have agreed a lower price with you can enter it
+        when they pay, down to the minimum weekly rent. Set that to 0 to use 80%
+        of the weekly rent.
       </p>
 
       {/* specifications — the grid shown in the customer's detail modal */}

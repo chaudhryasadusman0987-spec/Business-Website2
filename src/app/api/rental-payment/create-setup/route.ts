@@ -13,11 +13,12 @@ import { validateEmail } from "@/lib/rental-validation"
 import { RENTAL_STATEMENT_SUFFIX, stripeClient } from "@/lib/stripe-server"
 import { RENTAL_INITIAL_PAYMENT, closeUnpaidCheckouts, initialChargeCents } from "@/lib/rental-checkout"
 import { readyToPay } from "@/lib/rental-application"
-import { bondForBooking, priceBooking } from "@/lib/booking-pricing"
+import { bondForBooking, priceBooking, rentRangeForRental } from "@/lib/booking-pricing"
 import { verificationEnabled } from "@/lib/rental-flags"
 import { isBookable } from "@/lib/vehicles"
 import { runAfter } from "@/lib/run-after"
-import { RENTAL_TERMS_VERSION, billingWeekday, chargeConsentSentence } from "@/lib/rental-terms"
+import { checkRent, type RentRange } from "@/lib/rental-rent"
+import { RENTAL_TERMS_VERSION, billingWeekday } from "@/lib/rental-terms"
 
 export const runtime = "nodejs"
 
@@ -74,9 +75,11 @@ export async function POST(req: Request) {
     let weeklyRate: number
     let listedWeeklyRate: number
     let link = null
+    let range: RentRange | null
     if (rental) {
       weeklyRate = rental.agreedWeeklyRate
       listedWeeklyRate = rental.listedWeeklyRate
+      range = rentRangeForRental(rental, vehicle)
       // The link is read from the saved booking, not the request: leaving the
       // token out must not unlock a bond the admin fixed.
       if (rental.bookingToken) {
@@ -94,6 +97,13 @@ export async function POST(req: Request) {
       weeklyRate = p.weekly
       listedWeeklyRate = p.listed
       link = p.link
+      range = p.range
+      // Rent the renter already changed, then came back to pick another bond.
+      if (range && body.weeklyRent != null) {
+        const rent = checkRent(range, body.weeklyRent)
+        if (!rent.ok) return NextResponse.json({ error: rent.error }, { status: 400 })
+        weeklyRate = rent.amount
+      }
     }
 
     // Bond: card and direct debit follow exactly the same rules.
@@ -218,6 +228,7 @@ export async function POST(req: Request) {
         licenceState: str("licenceState"),
         setupIntentId: "",
         bookingToken: link?.token ?? null,
+        rentChanged: range !== null && weeklyRate !== listedWeeklyRate,
       })
     }
 
@@ -229,7 +240,6 @@ export async function POST(req: Request) {
       }),
     )
 
-    const weekday = billingWeekday()
     return NextResponse.json({
       clientSecret: paymentIntent.client_secret,
       paymentIntentId: paymentIntent.id,
@@ -240,8 +250,8 @@ export async function POST(req: Request) {
       bondAmount,
       recommendedBond: bond.recommended,
       totalToday: amountCents / 100,
-      weekday,
-      consentSentence: chargeConsentSentence(weeklyRate, weekday),
+      rentRange: range,
+      weekday: billingWeekday(),
       termsVersion: RENTAL_TERMS_VERSION,
     })
   } catch (err) {

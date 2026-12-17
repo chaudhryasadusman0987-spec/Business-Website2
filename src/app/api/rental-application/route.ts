@@ -27,6 +27,7 @@ import {
 
 import { readyToPay } from "@/lib/rental-application"
 import { verificationEnabled } from "@/lib/rental-flags"
+import { rentChangeWarning } from "@/lib/rental-rent"
 import { openBookingLink } from "@/lib/booking-links-server"
 
 // nodemailer + Buffer need the Node runtime (not edge).
@@ -204,7 +205,7 @@ export async function POST(req: Request) {
         }
         vehicleRego = vehicle.rego
         paymentRef = paymentReference(vehicle)
-        const weeklyRate = link ? link.weeklyRate : vehicle.weeklyRate
+        const weeklyRate = application?.agreedWeeklyRate ?? link?.weeklyRate ?? vehicle.weeklyRate
         if (weeklyRate > 0) {
           weeklyLabel = `${weeklyRate.toLocaleString("en-AU")} per week` + (link ? " (booking link)" : "")
         }
@@ -254,6 +255,11 @@ export async function POST(req: Request) {
             <span style="color:#856404">${esc(firstName)} ${esc(lastName)} — ${esc(phoneLabel)}</span>
           </div>
 
+          ${
+            application && rentChangeWarning(application)
+              ? `<p style="background:#fff3cd;padding:12px;color:#856404;font-weight:bold">⚠️ ${esc(rentChangeWarning(application)!)}</p>`
+              : ""
+          }
           <h3 style="color:#1a1a2e;margin:0 0 12px">Vehicle Requested</h3>
           <div style="background:#eeedfe;border-radius:8px;padding:12px;margin-bottom:20px">
             <p style="font-weight:bold;color:#534ab7;margin:0">

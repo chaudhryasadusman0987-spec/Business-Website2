@@ -224,6 +224,8 @@ async function migrateVehicleCompliance(): Promise<void> {
   `
   // Recommended bond for the card / BECS checkout. Nullable: blank = use bond.
   await db`ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS bond_amount NUMERIC`
+  // Lowest weekly rent a renter can enter at checkout. Blank = 80% of weekly_rate.
+  await db`ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS min_weekly_rent NUMERIC`
 }
 
 let vehicleCompliance: Promise<void> | null = null
@@ -571,6 +573,7 @@ interface VehicleRow {
   bond: string | number
   // Absent until the bond_amount migration has run.
   bond_amount?: string | number | null
+  min_weekly_rent?: string | number | null
   // Absent until the insurance_excess migration has run.
   insurance_excess?: string | number | null
   available: boolean
@@ -622,6 +625,7 @@ function toVehicle(r: VehicleRow): RentalVehicle {
     weeklyRate: Number(r.weekly_rate),
     bond: Number(r.bond),
     bondAmount: r.bond_amount == null ? null : Number(r.bond_amount),
+    minWeeklyRent: r.min_weekly_rent == null ? null : Number(r.min_weekly_rent),
     insuranceExcess:
       r.insurance_excess == null ? DEFAULT_INSURANCE_EXCESS : Number(r.insurance_excess),
     // Rows not yet migrated fall back to the old boolean.
@@ -778,7 +782,8 @@ export async function createVehicle(input: VehicleInput): Promise<RentalVehicle>
       (id, name, year, make, model, type, rego, image, images, image_alt,
        weekly_rate, bond, insurance_excess, available, status, sort_order,
        variant, fuel_type, engine, transmission, seats, colours,
-       rego_expiry, ctp_expiry, insurance_expiry, next_service_date, bond_amount)
+       rego_expiry, ctp_expiry, insurance_expiry, next_service_date, bond_amount,
+       min_weekly_rent)
     VALUES (
       ${id},
       ${input.name},
@@ -806,7 +811,8 @@ export async function createVehicle(input: VehicleInput): Promise<RentalVehicle>
       ${input.ctpExpiry || null}::date,
       ${input.insuranceExpiry || null}::date,
       ${input.nextServiceDate || null}::date,
-      ${input.bondAmount ?? null}
+      ${input.bondAmount ?? null},
+      ${input.minWeeklyRent ?? null}
     )
     RETURNING *
   `.catch((err) => {
@@ -839,6 +845,7 @@ export async function updateVehicle(
       weekly_rate = ${input.weeklyRate},
       bond        = ${input.bond},
       bond_amount = ${input.bondAmount ?? null},
+      min_weekly_rent = ${input.minWeeklyRent ?? null},
       insurance_excess = ${excessOrDefault(input.insuranceExcess)},
       available   = ${input.status === "available"},
       -- Right-hand side reads the old row, so this compares old vs new status.
@@ -1376,6 +1383,9 @@ export interface RentalAgreement {
   detailsUpdatedAt: string | null
   /** The admin booking link (/rent/[token]) this was started from. */
   bookingToken: string | null
+  /** When the renter changed the website price themselves at checkout. Null =
+   *  any difference from listedWeeklyRate is a price we set. */
+  rentChangedAt: string | null
 }
 
 export interface IdentityChecks {
@@ -1388,6 +1398,7 @@ export interface IdentityChecks {
 
 interface RentalAgreementRow {
   booking_token?: string | null
+  rent_changed_at?: string | Date | null
   id: string
   vehicle_id: string
   vehicle_name: string
@@ -1502,6 +1513,7 @@ function toRentalAgreement(r: RentalAgreementRow): RentalAgreement {
     createdAt: r.created_at ? new Date(r.created_at).toISOString() : null,
     detailsUpdatedAt: r.details_updated_at ? new Date(r.details_updated_at).toISOString() : null,
     bookingToken: r.booking_token ?? null,
+    rentChangedAt: r.rent_changed_at ? new Date(r.rent_changed_at).toISOString() : null,
   }
 }
 
@@ -1922,6 +1934,7 @@ async function migrateRentalProtection(): Promise<void> {
     "agreement_hash TEXT",
     "details_updated_at TIMESTAMPTZ",
     "booking_token TEXT",
+    "rent_changed_at TIMESTAMPTZ",
     "created_at TIMESTAMPTZ NOT NULL DEFAULT now()",
   ]
   // One statement, not one per column: this runs on every cold start, and the
@@ -2035,6 +2048,8 @@ export interface PendingRentalInput extends RentalAgreementInput {
   recommendedBond: number
   paymentIntentId: string
   bookingToken: string | null
+  /** The renter typed in a different rent from the website price. */
+  rentChanged: boolean
 }
 
 /**
@@ -2051,7 +2066,8 @@ export async function createPendingRental(input: PendingRentalInput): Promise<vo
       bond_weeks, bond_amount, payment_method, stripe_customer_id,
       stripe_subscription_id, stripe_payment_method_id, status,
       customer_address, licence_number, licence_state, setup_intent_id,
-      bond_option, recommended_bond, payment_intent_id, booking_token
+      bond_option, recommended_bond, payment_intent_id, booking_token,
+      rent_changed_at
     ) VALUES (
       ${input.id}, ${input.vehicleId}, ${input.vehicleName}, ${input.vehicleRego},
       ${input.customerName}, ${input.customerEmail}, ${input.customerPhone},
@@ -2061,7 +2077,7 @@ export async function createPendingRental(input: PendingRentalInput): Promise<vo
       ${input.customerAddress}, ${input.licenceNumber}, ${input.licenceState},
       ${input.setupIntentId},
       ${input.bondOption}, ${input.recommendedBond}, ${input.paymentIntentId},
-      ${input.bookingToken}
+      ${input.bookingToken}, ${input.rentChanged ? new Date().toISOString() : null}
     )
   `
 }
@@ -2366,6 +2382,30 @@ export async function attachCheckout(
         recommended_bond = ${c.recommendedBond}, listed_weekly_rate = ${c.listedWeeklyRate},
         agreed_weekly_rate = ${c.agreedWeeklyRate}
     WHERE id = ${id} AND status = 'pending_payment' AND agreement_hash IS NOT NULL
+    RETURNING id
+  `) as { id: string }[]
+  return rows.length > 0
+}
+
+/**
+ * The renter changed the weekly rent before paying. Whatever they had agreed
+ * to at the old rent is cleared; `resign` (verification mode) also drops the
+ * payment so they go back through signing. False = paid or replaced meanwhile.
+ */
+export async function changePendingRent(
+  id: string,
+  c: { paymentIntentId: string; weeklyRate: number; resign: boolean },
+): Promise<boolean> {
+  await ensureRentalProtectionSchema()
+  const rows = (await sql()`
+    UPDATE rental_agreements
+    SET agreed_weekly_rate = ${c.weeklyRate},
+        rent_changed_at = CASE WHEN listed_weekly_rate = ${c.weeklyRate} THEN NULL ELSE now() END,
+        payment_intent_id = CASE WHEN ${c.resign} THEN NULL ELSE payment_intent_id END,
+        details_updated_at = CASE WHEN ${c.resign} THEN now() ELSE details_updated_at END,
+        terms_text = NULL, terms_accepted_at = NULL, terms_typed_name = NULL,
+        terms_ip = NULL, terms_user_agent = NULL, terms_version = NULL, agreement_hash = NULL
+    WHERE id = ${id} AND status = 'pending_payment' AND payment_intent_id = ${c.paymentIntentId}
     RETURNING id
   `) as { id: string }[]
   return rows.length > 0

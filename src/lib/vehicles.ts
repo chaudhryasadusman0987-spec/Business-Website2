@@ -37,6 +37,11 @@ export interface RentalVehicle {
    */
   bondAmount?: number | null
   /**
+   * Lowest weekly rent a renter can enter at checkout. Null = 80% of the
+   * weekly rate (see rental-rent.ts). Never sent to the public site.
+   */
+  minWeeklyRent?: number | null
+  /**
    * Insurance Access Fee (excess) in AUD for this car — what the renter pays
    * if at fault in an accident. Charged only after an admin approves a claim.
    */
@@ -124,6 +129,7 @@ export function toPublicVehicle(v: RentalVehicle): RentalVehicle {
     weeklyRate: isBookable(v) ? v.weeklyRate : 0,
     bond: isBookable(v) ? v.bond : 0,
     bondAmount: isBookable(v) ? v.bondAmount : null,
+    minWeeklyRent: null,
     // Compliance dates are for the owner, not the public.
     regoExpiry: "",
     ctpExpiry: "",
@@ -204,6 +210,7 @@ export function blankVehicleInput(): VehicleInput {
     weeklyRate: 0,
     bond: 0,
     bondAmount: null,
+    minWeeklyRent: null,
     insuranceExcess: 1250,
     status: "available",
     sortOrder: 0,
